@@ -171,10 +171,12 @@ void rk_screen_start(void) {
     watch_for_wake();
     wanted = YES;
     begin();
+    rk_share_pages(YES);
 }
 
 void rk_screen_stop(void) {
     ready();
+    rk_share_pages(NO);
     wanted = NO;
     told_lost = NO;
     retry_after = 1;

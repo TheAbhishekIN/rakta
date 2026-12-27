@@ -494,3 +494,33 @@ test "Return that changes nothing counts as a step that did not work" {
     assert a.still == 1
     assert !Action { do: "press", keys: .Some("cmd+c") }.should_show()
 }
+
+test "a site can be named in many ways" {
+    let cats = "https://www.youtube.com/results?search_query=cats"
+    for said in ["Open the YouTube and search for cats", "open up youtube and search cats", "open youtube.com and then search for cats", "find cats in YouTube", "search the youtube for cats"] { assert address(said) == cats }
+    assert address("open the YouTube") == "youtube.com"
+    assert may_go_on("Open YouTube")
+    assert may_go_on("hey rakta, search for")
+    assert !may_go_on("open my notes and write")
+}
+
+test "scrolling can be asked for in many ways" {
+    for said in ["scroll down", "Scroll down.", "scroll the page down", "go down", "scroll", "scroll down again", "please scroll down the page", "scroll it down a bit"] { assert step(said) == "scroll down" }
+    for said in ["scroll up", "go up", "scroll the page up a little", "scroll this page up"] { assert step(said) == "scroll up" }
+    assert instant("go down to the shop") is .None
+    assert instant("go upstairs") is .None
+}
+
+test "the end of a page is said, not tried again" {
+    let a = Agent {}
+    let out: Vec<Effect> = Vec.new()
+    a.start("scroll down", false, 0, mut out)
+    let id = 0
+    for e in out { if e is .Act { id: number } { id = number } }
+    out.clear()
+    a.acted(id, false, "The page is already at the bottom.", 10, mut out)
+    assert !a.busy()
+    let said = false
+    for e in out { if e is .Say(words) && words.contains("bottom") { said = true } }
+    assert said
+}

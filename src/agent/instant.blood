@@ -54,7 +54,13 @@ priv fn rest_of(text: str, command: str) -> str {
 priv fn press(keys: str) -> Option<Instant> { .Some(.Do(Action { do: "press", keys: .Some(keys.clone()) })) }
 
 /// "scroll down a bit", "scroll up 5"
-priv fn scrolling(said: str) -> Option<Instant> {
+priv fn scrolling(all: str) -> Option<Instant> {
+    // "scroll the page down", "go down", "scroll it up a bit" and "scroll down again" mean the same.
+    let said = all.replace(" the page", "").replace(" this page", "").replace(" the screen", "").replace("scroll it ", "scroll ").replace(" again", "")
+    if said == "scroll" || said == "keep scrolling" { said = "scroll down" }
+    if said.starts_with("go down") || said.starts_with("go up") || said.starts_with("move down") || said.starts_with("move up") {
+        said = said.replace("go ", "scroll ").replace("move ", "scroll ")
+    }
     let up = said.starts_with("scroll up")
     if !up && !said.starts_with("scroll down") { return .None }
     let how = (said.strip_prefix(if up { "scroll up" } else { "scroll down" }) ?? "").trim()
@@ -116,6 +122,7 @@ priv fn opening(said: str) -> Option<Instant> {
         let padded = " $name "
         if name.is_empty() || name.count(" ") > 2 { return .None }
         for word in [" and ", " my ", " the ", " a ", " in ", " with "] { if padded.contains(word) { return .None } }
+        if search_page(name) is .Some(_) { return .Some(.Do(Action { do: "open", url: .Some(if name == "wikipedia" { "wikipedia.org" } else { "$name.com" }) })) }
         if is_address(name) { return .Some(.Do(Action { do: "open", url: .Some(name) })) }
         if start == "go to " { return .None }
         return .Some(.Do(Action { do: "open", app: .Some(name) }))
@@ -136,8 +143,10 @@ priv fn search_page(site: str) -> Option<str> {
 
 /// "open youtube and search for cats", "search youtube for cats", "search for cats on youtube".
 /// The results page has its own address, so nothing has to be typed or pressed.
-priv fn searching(said: str) -> Option<Instant> {
+priv fn searching(all: str) -> Option<Instant> {
     for site in ["youtube", "google", "wikipedia", "github"] {
+        if !all.contains(site) { continue }
+        let said = all.replace("the $site", site).replace("open up ", "open ").replace("$site.com", site).replace(" and then search", " and search").replace(" in $site", " on $site")
         let words = ""
         for start in ["open $site and search for ", "open $site and search ", "go to $site and search for ", "go to $site and search ", "open $site and find ", "search $site for "] {
             if said.starts_with(start) { words = said.strip_prefix(start) ?? ""; break }
@@ -160,6 +169,16 @@ priv fn searching(said: str) -> Option<Instant> {
         }
     }
     .None
+}
+
+/// "Open YouTube" may go on with "and search for…", so it is worth waiting for the end.
+pub fn may_go_on(text: str) -> bool {
+    let said = without_politeness(plain(text))
+    if said.starts_with("search") { return true }
+    for site in ["youtube", "google", "wikipedia", "github"] {
+        if said.contains(site) && (said.starts_with("open") || said.starts_with("go to")) { return true }
+    }
+    false
 }
 
 pub fn instant(text: str) -> Option<Instant> {

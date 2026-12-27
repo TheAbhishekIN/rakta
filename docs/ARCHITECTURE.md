@@ -36,8 +36,20 @@
 - **Press first, mouse second.** `mac/hands.m` presses the button around the place through accessibility. Only when that
   is not possible, or changed nothing, it uses the mouse. macOS drops mouse clicks without the permission for all apps,
   so after two steps without effect Rakta stops and names the switch.
-- **An address beats typing.** Pages and searches are opened by their address. Return in a field is an accessibility action
-  first and a key second, because a browser can ignore a key that is sent straight to it.
+- **A page is invisible until the browser is asked.** Chrome and its relatives describe only their own toolbar until
+  `AXEnhancedUserInterface` is set, and Electron apps until `AXManualAccessibility` is. Chrome needs two seconds after
+  that. `mac/reader.m` asks when the bar opens and switches it off again when the bar closes.
+- **Without the permission for all apps, use accessibility for everything.** Clicks, Return, shortcuts and scrolling each
+  have a way without the mouse or keys in `mac/hands.m`. `last run.log` says which way every step went.
+- **The Dock covers the screen.** macOS lists an invisible, full-size Dock window above every app. `owner_at` skips it.
+- **A page is scrolled by its words.** Chrome has no scroll bar to move and cuts every frame off at the window's edge, so
+  what lies further down cannot be seen there. The place of a text's first letter is still true. `scroll_page` finds the
+  words that far away and asks Chrome to show them, which puts them in the middle of the window.
+- **Dragging follows the pointer.** Blood's windows never pass on "mouse was dragged" events, so `mac/menubar.m` reads
+  the pointer from the press until the button is let go.
+- **An address beats typing.** Pages and searches are opened by their address. When macOS drops
+  keys, Return in a page's search field presses the Search button beside it, because Chrome has no accessibility action
+  for Return.
 - **A permission can be for one app only.** Since macOS 27.3 the person can let Rakta control some apps and not
   others. `rk_may_control` in `mac/permissions.m` asks about the app in front before each step. When the answer is
   no, `Agent.locked_out` lets macOS ask the person, and "try again" starts the request over.

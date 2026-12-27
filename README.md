@@ -70,7 +70,7 @@ The Muse Ember address is a best guess. If it does not work, choose *Other* and 
 - Keys are kept in your Keychain. They go only to the provider they belong to.
 - When you ask for something, a picture of your screen and the text of the app in front go to that provider.
 - Password fields and the windows of password managers are blacked out in that picture.
-- Pictures stay in memory. Rakta writes no pictures, sound or conversations to disk, only your settings and the notes you ask it to remember.
+- Pictures stay in memory. Rakta writes no pictures, sound or conversations to disk, only your settings and the notes you ask it to remember. Its log in `~/Library/Logs/Rakta` names the app, the kind of each step, the kind and number of items, and whether it worked, but never what you say or type or what a page says.
 - Your voice is turned into text on this Mac, unless you allow Apple's online service in Settings.
 
 ## Thanks

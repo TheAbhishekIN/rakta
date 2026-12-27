@@ -169,7 +169,7 @@ pub fn start_early(mut s: App, count: u64, now: u64, mut out: Vec<rakta.agent.Ef
     if quick is .Some(q) && !(q is .Do(_)) { return }
     // More words may still come, and a page that was opened stays open.
     if quick is .Some(q) && q is .Do(a) && a.url is .Some(_) { return }
-    if s.heard.trim().count(" ") < 2 && !scrolls { return }
+    if (s.heard.trim().count(" ") < 2 && !scrolls) || rakta.agent.may_go_on(s.heard) { return }
     prepare(mut s)
     s.agent.start(s.heard, true, now, mut out)
 }
@@ -356,6 +356,7 @@ priv fn on_menu(mut s: App, item: str, mut out: Vec<rakta.agent.Effect>, mut cmd
     match item {
         "listen" => if s.listening { stop_listening(mut s, true) } else { open_bar(mut s, mut cmds); listen(mut s) }
         "bar" => if s.bar_shown { close_bar(mut s, mut out, mut cmds) } else { open_bar(mut s, mut cmds) }
+        "show" => if !s.bar_shown { open_bar(mut s, mut cmds) }
         "stop" => stop(mut s, mut out)
         "settings" => open_settings(mut s)
         "quit" => rakta.mac.Mac.quit()

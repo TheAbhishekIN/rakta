@@ -21,6 +21,7 @@ static _Atomic int held_button;           // 0 none, 1 left, 2 right
 // for some apps. Then they go straight to the app instead. 0 when the normal way works.
 static pid_t straight_to;
 static CGWindowID straight_window;
+static const char *way = "";              // how the last step was done, for the log
 
 static void let_go_at_exit(void);
 static void ready(void) {
@@ -128,6 +129,7 @@ static NSString *click(Go g, CGPoint p, BOOL right, int count) {
     if (!glide(g, p, kCGEventMouseMoved) || !rest(g, 0.05)) return STOPPED; // some buttons only appear under the mouse
     CGPoint here = pointer();
     if (!straight_to && hypot(here.x - p.x, here.y - p.y) > 6) return @"The mouse did not get there, so nothing was clicked.";
+    way = "mouse";
     for (int i = 1; i <= count; i++) {
         hold(p, right, i);
         usleep(40000);
@@ -209,6 +211,7 @@ static BOOL menu_is_open(pid_t pid) {
 static Press perform(Go g, AXUIElementRef e, CFStringRef action) {
     AXUIElementSetMessagingTimeout(e, 2);
     AXError err = AXUIElementPerformAction(e, action);
+    way = "accessibility";
     if (err == kAXErrorSuccess) return PRESSED;
     if (err != kAXErrorCannotComplete) return CANNOT;
     return menu_is_open(g.app) ? PRESSED : NOT_SURE; // apps stay silent while their menu is open
@@ -221,6 +224,8 @@ static pid_t owner_at(NSArray<NSDictionary *> *windows, CGPoint p, pid_t me) {
         CGRect f;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &f) || !CGRectContainsPoint(f, p)) continue;
         pid_t owner = [w[(id)kCGWindowOwnerPID] intValue];
+        // The Dock keeps an invisible window over the whole display.
+        if ([w[(id)kCGWindowOwnerName] isEqual:@"Dock"] && f.size.width > 600 && f.size.height > 600) continue;
         if (owner == me || [w[(id)kCGWindowLayer] intValue] >= pointer_layer || [w[(id)kCGWindowAlpha] doubleValue] <= 0) continue;
         return owner;
     }
@@ -264,7 +269,7 @@ static BOOL can_do(AXUIElementRef e, CFStringRef action) {
 
 static BOOL on_page(AXUIElementRef e) {
     id here = (__bridge id)e;
-    for (int up = 0; here && up < 40; up++) {
+    for (int up = 0; here && up < 100; up++) { // pages nest deep
         id role = rk_ax((__bridge AXUIElementRef)here, kAXRoleAttribute);
         if ([role isEqual:@"AXWebArea"]) return YES;
         if (!role || [role isEqual:@"AXWindow"]) return NO;
@@ -273,21 +278,57 @@ static BOOL on_page(AXUIElementRef e) {
     return NO;
 }
 
-// The words or the picture inside a button say yes to a press and then do nothing. So this
-// looks for the button around them, and answers nil when a press would mean nothing.
-static id button_around(AXUIElementRef e) {
-    // On a web page everything with a click handler can be pressed, and it can lie further out.
-    BOOL page = on_page(e);
+static BOOL is_field(id role) { return [@[ @"AXTextField", @"AXTextArea", @"AXSearchField", @"AXComboBox" ] containsObject:role ?: @""]; }
+
+static id pressable_around(AXUIElementRef e, int steps) {
     id here = (__bridge id)e;
-    for (int up = 0; here && up < (page ? 8 : 5); up++) {
-        id role = rk_ax((__bridge AXUIElementRef)here, kAXRoleAttribute);
-        if ([@[ @"AXWindow", @"AXWebArea", @"AXTextField", @"AXTextArea", @"AXComboBox" ] containsObject:role ?: @"AXWindow"]) return nil;
-        if (!page && [@[ @"AXRow", @"AXCell" ] containsObject:role]) return nil;
-        if ((page || is_pressable(role)) && can_do((__bridge AXUIElementRef)here, kAXPressAction)) return here;
-        if (is_pressable(role)) return nil;
+    for (int up = 0; here && up < steps; up++) {
+        if (is_pressable(rk_ax((__bridge AXUIElementRef)here, kAXRoleAttribute)) && can_do((__bridge AXUIElementRef)here, kAXPressAction)) return here;
         here = rk_ax((__bridge AXUIElementRef)here, kAXParentAttribute);
     }
     return nil;
+}
+
+// A heading or a card around the link: the link inside it, at the place to click.
+static id pressable_inside(AXUIElementRef e, CGPoint p) {
+    NSMutableArray *look = [NSMutableArray arrayWithObject:(__bridge id)e];
+    for (NSUInteger i = 0; i < look.count && i < 60; i++) {
+        AXUIElementRef one = (__bridge AXUIElementRef)look[i];
+        CGRect f;
+        if (!rk_element_frame(one, &f) || !CGRectContainsPoint(f, p)) continue;
+        if (i && is_pressable(rk_ax(one, kAXRoleAttribute)) && can_do(one, kAXPressAction)) return look[i];
+        id children = rk_ax(one, kAXChildrenAttribute);
+        if ([children isKindOfClass:NSArray.class]) [look addObjectsFromArray:children];
+    }
+    return nil;
+}
+
+// The words or the picture inside a button say yes to a press and then do nothing. So this looks
+// for the button that is meant, and answers nil when a press would mean nothing.
+static id button_for(AXUIElementRef e, CGPoint p) {
+    if (is_field(rk_ax(e, kAXRoleAttribute))) return nil;
+    BOOL page = on_page(e);
+    id found = page ? pressable_around(e, 8) ?: pressable_inside(e, p) : nil;
+    if (found) return found;
+    // On a web page anything with a click handler can be pressed, and it can lie further out.
+    id here = (__bridge id)e;
+    for (int up = 0; here && up < (page ? 8 : 5); up++) {
+        id role = rk_ax((__bridge AXUIElementRef)here, kAXRoleAttribute);
+        if ([@[ @"AXWindow", @"AXWebArea", @"AXTextField", @"AXTextArea", @"AXComboBox" ] containsObject:role ?: @"AXWindow"]) break;
+        if (!page && [@[ @"AXRow", @"AXCell" ] containsObject:role]) break;
+        if ((page || is_pressable(role)) && can_do((__bridge AXUIElementRef)here, kAXPressAction)) return here;
+        if (is_pressable(role)) break;
+        here = rk_ax((__bridge AXUIElementRef)here, kAXParentAttribute);
+    }
+    return nil;
+}
+
+// Where a link leads, when it is a web address.
+static NSString *address_of(id button) {
+    if (!button || ![rk_ax((__bridge AXUIElementRef)button, kAXRoleAttribute) isEqual:@"AXLink"]) return nil;
+    id url = rk_ax((__bridge AXUIElementRef)button, kAXURLAttribute);
+    if (![url isKindOfClass:NSURL.class] || ![@[ @"http", @"https" ] containsObject:[url scheme].lowercaseString ?: @""]) return nil;
+    return [url absoluteString];
 }
 
 // Scrolls the element into its window when it is outside, and answers where to click it.
@@ -301,33 +342,37 @@ static CGPoint into_view(Go g, AXUIElementRef e, CGPoint p) {
     return CGRectIsEmpty(seen) ? p : CGPointMake(CGRectGetMidX(seen), CGRectGetMidY(seen));
 }
 
-static BOOL is_field(id role) { return [@[ @"AXTextField", @"AXTextArea", @"AXSearchField", @"AXComboBox" ] containsObject:role ?: @""]; }
 static BOOL take_keyboard(AXUIElementRef e) {
     if (AXUIElementSetAttributeValue(e, kAXFocusedAttribute, kCFBooleanTrue) != kAXErrorSuccess) return NO;
     id on = rk_ax(e, kAXFocusedAttribute);
     return [on isKindOfClass:NSNumber.class] && [on boolValue];
 }
 
-static NSString *click_place(Go g, CGPoint p, BOOL right, int count, BOOL by_mouse) {
-    AXUIElementRef e = !right && count == 1 && !by_mouse ? copy_element_at(g, p) : NULL;
-    id button = e ? button_around(e) : nil;
-    Press done = button ? perform(g, (__bridge AXUIElementRef)button, kAXPressAction) : CANNOT;
-    if (e) CFRelease(e);
-    if (stopped(g)) return STOPPED;
-    return done == PRESSED ? nil : done == NOT_SURE ? UNSURE : click(g, p, right, count);
-}
+static NSString *open_thing(Go g, NSDictionary *a);
 
-// `by_mouse`: pressing it changed nothing the last time.
-static NSString *click_element(Go g, AXUIElementRef e, CGPoint p, BOOL right, int count, BOOL by_mouse) {
+// `again`: pressing it changed nothing the last time. The mouse is next, but when macOS drops
+// Rakta's mouse, a link can still be opened by its address.
+static NSString *click_element(Go g, AXUIElementRef e, CGPoint p, BOOL right, int count, BOOL again) {
     Press done = CANNOT;
-    if (count == 1 && !by_mouse) {
-        id button = right ? nil : button_around(e);
+    id button = right ? nil : button_for(e, p);
+    fprintf(stderr, "click on %s, presses %s%s%s\n", [rk_ax(e, kAXRoleAttribute) UTF8String] ?: "?",
+            [rk_ax((__bridge AXUIElementRef)button, kAXRoleAttribute) UTF8String] ?: "nothing", again ? ", again" : "", straight_to ? ", no mouse" : "");
+    if (straight_to && again && address_of(button)) { way = "address"; return open_thing(g, @{ @"url": address_of(button) }); }
+    if ((count == 1 && !again) || straight_to) {
         if (right && can_do(e, kAXShowMenuAction)) done = perform(g, e, kAXShowMenuAction);
         else if (button) done = perform(g, (__bridge AXUIElementRef)button, kAXPressAction);
-        else if (!right && is_field(rk_ax(e, kAXRoleAttribute)) && take_keyboard(e)) done = PRESSED;
+        else if (!right && is_field(rk_ax(e, kAXRoleAttribute)) && take_keyboard(e)) { way = "accessibility"; done = PRESSED; }
     }
     if (stopped(g)) return STOPPED;
     return done == PRESSED ? nil : done == NOT_SURE ? UNSURE : click(g, into_view(g, e, p), right, count);
+}
+
+static NSString *click_place(Go g, CGPoint p, BOOL right, int count, BOOL again) {
+    AXUIElementRef e = copy_element_at(g, p);
+    if (!e) { fprintf(stderr, "click on a place with no item\n"); return click(g, p, right, count); }
+    NSString *problem = click_element(g, e, p, right, count, again);
+    CFRelease(e);
+    return problem;
 }
 
 static id menu_entry(id menu, NSString *want) {
@@ -362,6 +407,193 @@ static NSString *choose_menu(Go g, NSArray *path) {
     return done == PRESSED ? nil : done == NOT_SURE ? UNSURE : @"The menu item could not be chosen.";
 }
 
+// The same shortcut in the app's menus. Choosing it there works when macOS drops keys.
+static id menu_with_key(Go g, CGEventFlags flags, NSString *last, NSNumber *code) {
+    AXUIElementRef app = rk_copy_app(g.app);
+    id bar = rk_ax(app, kAXMenuBarAttribute);
+    CFRelease(app);
+    int want = (flags & kCGEventFlagMaskShift ? 1 : 0) | (flags & kCGEventFlagMaskAlternate ? 2 : 0)
+             | (flags & kCGEventFlagMaskControl ? 4 : 0) | (flags & kCGEventFlagMaskCommand ? 0 : 8);
+    NSArray *ask = @[ @"AXMenuItemCmdChar", @"AXMenuItemCmdModifiers", @"AXMenuItemCmdVirtualKey", (id)kAXChildrenAttribute ];
+    NSMutableArray *look = [NSMutableArray arrayWithObjects:bar, nil];
+    CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 0.8;
+    for (NSUInteger i = 0; i < look.count && i < 900 && CFAbsoluteTimeGetCurrent() < end && !stopped(g); i++) {
+        CFArrayRef got = NULL;
+        AXUIElementRef e = (__bridge AXUIElementRef)look[i];
+        if (AXUIElementCopyMultipleAttributeValues(e, (__bridge CFArrayRef)ask, 0, &got) != kAXErrorSuccess || !got) continue;
+        NSArray *v = CFBridgingRelease(got);
+        if ([v[3] isKindOfClass:NSArray.class]) [look addObjectsFromArray:v[3]];
+        if (![v[1] isKindOfClass:NSNumber.class] || [v[1] intValue] != want) continue;
+        NSString *letter = [v[0] isKindOfClass:NSString.class] ? v[0] : @"";
+        BOOL same = code ? [v[2] isKindOfClass:NSNumber.class] && [v[2] isEqual:code] : [letter caseInsensitiveCompare:last] == NSOrderedSame;
+        if (same) return look[i];
+    }
+    return nil;
+}
+// NO when no menu has it.
+static BOOL press_in_menu(Go g, CGEventFlags flags, NSString *last, NSNumber *code, NSString **problem) {
+    id item = menu_with_key(g, flags, last, code);
+    if (!item && [last isEqualToString:@"="]) item = menu_with_key(g, flags, @"+", nil); // zooming in
+    if (!item) return NO;
+    id on = rk_ax((__bridge AXUIElementRef)item, kAXEnabledAttribute);
+    if ([on isKindOfClass:NSNumber.class] && ![on boolValue]) { *problem = @"That shortcut is turned off right now."; return YES; }
+    Press done = perform(g, (__bridge AXUIElementRef)item, kAXPressAction);
+    way = "menu";
+    *problem = done == PRESSED ? nil : done == NOT_SURE ? UNSURE : @"The shortcut could not be chosen.";
+    return done != CANNOT;
+}
+
+#pragma mark - Scrolling without the mouse
+
+static CGPoint middle_of_window(Go g) {
+    AXUIElementRef app = rk_copy_app(g.app);
+    id w = rk_ax(app, kAXFocusedWindowAttribute);
+    CFRelease(app);
+    CGRect f = CGRectZero;
+    if (w) rk_element_frame((__bridge AXUIElementRef)w, &f);
+    return CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+}
+
+// Moves the scroll bar. NO when this area has none that can be moved.
+static BOOL move_scroll_bar(AXUIElementRef area, double down) {
+    id bar = rk_ax(area, kAXVerticalScrollBarAttribute), children = rk_ax(area, kAXChildrenAttribute);
+    Boolean can = false;
+    CGRect seen, f;
+    if (!bar || AXUIElementIsAttributeSettable((__bridge AXUIElementRef)bar, kAXValueAttribute, &can) != kAXErrorSuccess || !can) return NO;
+    id value = rk_ax((__bridge AXUIElementRef)bar, kAXValueAttribute);
+    if (![value isKindOfClass:NSNumber.class] || !rk_element_frame(area, &seen)) return NO;
+    double tallest = 0;
+    for (id c in [children isKindOfClass:NSArray.class] ? children : @[])
+        if (![c isEqual:bar] && rk_element_frame((__bridge AXUIElementRef)c, &f)) tallest = MAX(tallest, f.size.height);
+    double hidden = tallest - seen.size.height;
+    if (hidden <= 1) return NO;
+    double to = MIN(1, MAX(0, [value doubleValue] + down / hidden));
+    return AXUIElementSetAttributeValue((__bridge AXUIElementRef)bar, kAXValueAttribute, (__bridge CFTypeRef)@(to)) == kAXErrorSuccess;
+}
+
+typedef enum { NOT_MOVED, MOVED, AT_THE_END } Moved;
+
+// All the words on a page, from top to bottom, in one question to the browser.
+static NSArray *words_on(id page, BOOL seen_only) {
+    NSDictionary *want = @{ @"AXSearchKey": @"AXStaticTextSearchKey", @"AXDirection": @"AXDirectionNext",
+                            @"AXResultsLimit": @3000, @"AXVisibleOnly": @(seen_only) };
+    CFTypeRef found = NULL;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)page, 1.5);
+    if (AXUIElementCopyParameterizedAttributeValue((__bridge AXUIElementRef)page, CFSTR("AXUIElementsForSearchPredicate"),
+                                                   (__bridge CFTypeRef)want, &found) != kAXErrorSuccess) return @[];
+    id list = CFBridgingRelease(found);
+    return [list isKindOfClass:NSArray.class] ? list : @[];
+}
+
+// Chrome cuts the frame of everything off at the edge of the window, so what lies further down
+// looks like a thin line there. Only the place of its first letter is the true one.
+static BOOL true_frame(id words, CGRect *out) {
+    CFRange first = { 0, 1 };
+    AXValueRef range = AXValueCreate(kAXValueTypeCFRange, &first);
+    CFTypeRef v = NULL;
+    AXError bad = AXUIElementCopyParameterizedAttributeValue((__bridge AXUIElementRef)words, kAXBoundsForRangeParameterizedAttribute, range, &v);
+    CFRelease(range);
+    id value = bad == kAXErrorSuccess ? CFBridgingRelease(v) : nil;
+    return value && CFGetTypeID((__bridge CFTypeRef)value) == AXValueGetTypeID()
+        && AXValueGetValue((__bridge AXValueRef)value, kAXValueTypeCGRect, out) && out->size.width > 0 && out->size.height > 0;
+}
+
+// A web page has no scroll bar to move. But it brings anything on it into view when asked, to the
+// middle of the window. So this finds the words that lie as far away as the page should move.
+static Moved scroll_page(Go g, id page, CGRect seen, CGPoint at, double down) {
+    CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+    NSArray *all = words_on(page, NO), *now = words_on(page, YES);
+    NSUInteger last = now.count ? [all indexOfObject:now.lastObject] : 0;
+    if (last == NSNotFound) last = 0;
+    double line = CGRectGetMidY(seen) + down;
+    int placed = 0, beside = 0;
+    NSMutableArray<NSDictionary *> *there = [NSMutableArray array], *edge = [NSMutableArray array];
+    for (NSUInteger n = 0; n < all.count && CFAbsoluteTimeGetCurrent() - began < 1.0 && !stopped(g); n++) {
+        // From what is on the screen onwards, in the direction of the scroll.
+        id words = all[down > 0 ? (last + n) % all.count : (last + all.count - n) % all.count];
+        CGRect f;
+        BOOL true_place = true_frame(words, &f);
+        if (!true_place && (placed || !rk_element_frame((__bridge AXUIElementRef)words, &f))) continue;
+        // Words far to the side may belong to a list that scrolls by itself.
+        if (fabs(CGRectGetMidX(f) - at.x) > seen.size.width * 0.42) { beside++; continue; }
+        if (true_place) {
+            placed++;
+            if (down > 0 ? CGRectGetMinY(f) >= CGRectGetMaxY(seen) : CGRectGetMaxY(f) <= CGRectGetMinY(seen))
+                [there addObject:@{ @"words": words, @"far": @(fabs(CGRectGetMidY(f) - line)), @"y": @(CGRectGetMidY(f)) }];
+        } else if (f.size.height < 2 && (down > 0 ? CGRectGetMaxY(f) > CGRectGetMaxY(seen) - 3 : CGRectGetMinY(f) < CGRectGetMinY(seen) + 3)) {
+            [edge addObject:words]; // somewhere further on, but not how far
+        }
+    }
+    if (!placed && edge.count) {
+        // Without true places, count: as many words fit in a window further on as in this one.
+        double windows = MAX(0, fabs(down) / seen.size.height - 0.5), guess = MIN(windows * MAX(1, (double)now.count), edge.count - 1.0);
+        for (NSUInteger n = 0; n < edge.count; n++) [there addObject:@{ @"words": edge[n], @"far": @(fabs(n - guess)) }];
+    }
+    [there sortUsingDescriptors:@[ [NSSortDescriptor sortDescriptorWithKey:@"far" ascending:YES] ]];
+    Moved done = placed && !there.count ? AT_THE_END : NOT_MOVED;
+    for (NSUInteger i = 0; i < there.count && i < 4 && done == NOT_MOVED && !stopped(g); i++) {
+        id words = there[i][@"words"];
+        NSNumber *y = there[i][@"y"];
+        AXUIElementPerformAction((__bridge AXUIElementRef)words, CFSTR("AXScrollToVisible"));
+        for (int t = 0; t < 10 && done == NOT_MOVED; t++) {
+            usleep(50000);
+            CGRect f;
+            if (y ? true_frame(words, &f) && fabs(CGRectGetMidY(f) - y.doubleValue) > 2
+                  : rk_element_frame((__bridge AXUIElementRef)words, &f) && f.size.height > 2) done = MOVED;
+        }
+    }
+    fprintf(stderr, "scroll %.0f: %lu words, %d placed, %d beside, %lu further, %s, %.0f ms\n", down, (unsigned long)all.count, placed, beside, (unsigned long)there.count,
+            done == MOVED ? "moved" : done == AT_THE_END ? "at the end" : "not moved", (CFAbsoluteTimeGetCurrent() - began) * 1000);
+    return done;
+}
+
+// The page in the app's window, when nothing was found under the mouse.
+static id page_in_front(Go g) {
+    AXUIElementRef app = rk_copy_app(g.app);
+    id window = rk_ax(app, kAXFocusedWindowAttribute) ?: rk_ax(app, kAXMainWindowAttribute);
+    CFRelease(app);
+    NSMutableArray *look = [NSMutableArray arrayWithObjects:window, nil];
+    for (NSUInteger i = 0; i < look.count && i < 300; i++) {
+        AXUIElementRef e = (__bridge AXUIElementRef)look[i];
+        if ([rk_ax(e, kAXRoleAttribute) isEqual:@"AXWebArea"]) return look[i];
+        id children = rk_ax(e, kAXChildrenAttribute);
+        if ([children isKindOfClass:NSArray.class]) [look addObjectsFromArray:children];
+    }
+    return nil;
+}
+
+static Moved scroll_this_page(Go g, id page, CGPoint at, double down) {
+    CGRect all, window;
+    id w = rk_ax((__bridge AXUIElementRef)page, kAXWindowAttribute);
+    if (!w || !rk_element_frame((__bridge AXUIElementRef)page, &all) || !rk_element_frame((__bridge AXUIElementRef)w, &window)) return NOT_MOVED;
+    CGRect seen = CGRectIntersection(all, window);
+    return CGRectIsEmpty(seen) ? NOT_MOVED : scroll_page(g, page, seen, at, down);
+}
+
+// From an element up: a scroll bar first, then the page around it.
+static Moved scroll_from(Go g, id start, CGPoint at, double down) {
+    id here = start, page = nil;
+    for (int up = 0; here && up < 100; up++) {
+        AXUIElementRef one = (__bridge AXUIElementRef)here;
+        NSString *role = rk_ax(one, kAXRoleAttribute);
+        if (!role || [role isEqual:@"AXWindow"]) break;
+        if ([role isEqual:@"AXScrollArea"] && move_scroll_bar(one, down)) return MOVED;
+        if ([role isEqual:@"AXWebArea"]) page = here; // the outermost one
+        here = rk_ax(one, kAXParentAttribute);
+    }
+    if (!page) page = page_in_front(g);
+    return page ? scroll_this_page(g, page, at, down) : NOT_MOVED;
+}
+
+// NO when there is no way without the mouse. `problem` is set when there was nowhere left to go.
+static BOOL scroll_quietly(Go g, CGPoint at, double down, NSString **problem) {
+    Moved done = scroll_from(g, CFBridgingRelease(copy_element_at(g, at)), at, down);
+    if (stopped(g)) { *problem = STOPPED; return YES; }
+    if (done == AT_THE_END) *problem = down > 0 ? @"The page is already at the bottom." : @"The page is already at the top.";
+    if (done != NOT_MOVED) way = "accessibility";
+    return done != NOT_MOVED;
+}
+
 #pragma mark - The keyboard
 
 static AXUIElementRef copy_focus(pid_t pid) CF_RETURNS_RETAINED {
@@ -386,6 +618,7 @@ static BOOL typing_a_password(Go g) {
 }
 
 static void key(CGKeyCode code, CGEventFlags flags) {
+    way = "key";
     for (int down = 1; down >= 0; down--) {
         CGEventRef e = CGEventCreateKeyboardEvent(NULL, code, down);
         if (e) CGEventSetFlags(e, flags);
@@ -477,6 +710,30 @@ static BOOL confirm_field(AXUIElementRef focus) {
     return NO;
 }
 
+// The Search button beside a field on a web page.
+static id search_button(AXUIElementRef field) {
+    id around = rk_ax(field, kAXParentAttribute);
+    for (int up = 0; around && up < 6; up++) {
+        if ([rk_ax((__bridge AXUIElementRef)around, kAXRoleAttribute) isEqual:@"AXWebArea"]) return nil;
+        NSMutableArray *look = [NSMutableArray arrayWithObject:around];
+        for (NSUInteger i = 0; i < look.count && i < 60; i++) {
+            AXUIElementRef e = (__bridge AXUIElementRef)look[i];
+            id children = rk_ax(e, kAXChildrenAttribute);
+            if ([children isKindOfClass:NSArray.class]) [look addObjectsFromArray:children];
+            if (![rk_ax(e, kAXRoleAttribute) isEqual:@"AXButton"]) continue;
+            for (NSString *part in @[ (id)kAXTitleAttribute, (id)kAXDescriptionAttribute ]) {
+                NSString *name = rk_ax(e, (__bridge CFStringRef)part);
+                if (![name isKindOfClass:NSString.class]) continue;
+                name = [name.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                // "Search with your voice" and "Clear search" are something else.
+                if ([@[ @"search", @"google search", @"submit search", @"submit search query", @"search button", @"go" ] containsObject:name]) return look[i];
+            }
+        }
+        around = rk_ax((__bridge AXUIElementRef)around, kAXParentAttribute);
+    }
+    return nil;
+}
+
 static BOOL is_browser(pid_t pid) {
     NSURL *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid].bundleURL.URLByStandardizingPath;
     for (NSURL *u in [NSWorkspace.sharedWorkspace URLsForApplicationsToOpenURL:[NSURL URLWithString:@"https://example.com"]])
@@ -500,13 +757,20 @@ static NSString *press_return(Go g) {
     AXUIElementRef focus = copy_focus(g.app);
     id value = focus && is_field(rk_ax(focus, kAXRoleAttribute)) && !rk_element_is_password(focus) ? rk_ax(focus, kAXValueAttribute) : nil;
     NSString *before = [value isKindOfClass:NSString.class] ? value : nil;
-    BOOL bar = before.length && !on_page(focus) && is_browser(g.app), done = straight_to && value && confirm_field(focus);
+    BOOL page = focus && on_page(focus), bar = before.length && !page && is_browser(g.app), done = NO;
+    if (straight_to && value) {
+        id button = page ? search_button(focus) : nil;
+        done = button ? perform(g, (__bridge AXUIElementRef)button, kAXPressAction) == PRESSED : confirm_field(focus);
+        if (done) way = button ? "search button" : "accessibility";
+    }
     // Only the address bar can be checked, so only there is a second try safe.
     if (bar && done) done = left_the_bar(g, focus, before, 0.4);
     if (!done) key(kVK_Return, 0);
     BOOL worked = !bar || done || left_the_bar(g, focus, before, 0.5);
     if (focus) CFRelease(focus);
-    return worked ? nil : @"Return did nothing in the address bar. Use open with the full web address instead.";
+    if (worked) return nil;
+    BOOL address = ![before containsString:@" "] && [before containsString:@"."];
+    return address ? open_thing(g, @{ @"url": before }) : @"Return did nothing in the address bar. Use open with the full web address instead.";
 }
 
 // Selects everything in the field, so that new text replaces it.
@@ -524,13 +788,14 @@ static BOOL select_all(Go g) {
 }
 
 static NSString *type_text(Go g, NSString *text) {
+    way = "typing";
     if (typing_a_password(g)) return PASSWORD;
     NSString *s = with_plain_lines(text), *before = focused_text(g);
     if (straight_to && s.length > 1 && [s hasSuffix:@"\n"]) {
         NSString *bad = type_text(g, [s substringToIndex:s.length - 1]);
         return bad ?: rest(g, 0.05) ? press_return(g) : STOPPED;
     }
-    if (straight_to && insert_text(g, s, before)) return nil;
+    if (straight_to && insert_text(g, s, before)) { way = "accessibility"; return nil; }
     for (NSUInteger i = 0; i < s.length;) {
         if (stopped(g)) return STOPPED;
         if (g.app && front_app() != g.app)
@@ -675,6 +940,18 @@ static NSString *press(Go g, NSString *combo) {
     BOOL letter = !named_keys()[last], pastes = command && [last isEqualToString:@"v"];
     if (((writes && (letter || [last isEqualToString:@"space"])) || pastes) && typing_a_password(g)) return PASSWORD;
     if (!letter && !flags && named_keys()[last].intValue == kVK_Return) return press_return(g);
+    NSString *problem = nil;
+    BOOL held = flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl);
+    if (straight_to && held && press_in_menu(g, flags, last, named_keys()[last], &problem)) return problem;
+    if (straight_to && !letter) {
+        AXUIElementRef focus = copy_focus(g.app);
+        BOOL writing = focus && is_field(rk_ax(focus, kAXRoleAttribute));
+        if (focus) CFRelease(focus);
+        BOOL far = flags == kCGEventFlagMaskCommand;
+        double down = [last isEqualToString:@"pagedown"] ? 600 : [last isEqualToString:@"pageup"] ? -600
+            : [last isEqualToString:@"end"] || (far && [last isEqualToString:@"down"]) ? 1e6 : [last isEqualToString:@"home"] || (far && [last isEqualToString:@"up"]) ? -1e6 : 0;
+        if (down && !writing && scroll_quietly(g, middle_of_window(g), down, &problem)) return problem;
+    }
     if (!letter) { key(named_keys()[last].unsignedShortValue, flags); return nil; }
 
     NSDictionary *own;
@@ -793,7 +1070,12 @@ static NSString *open_and_wait(Go g, NSURL *url, NSString *shown) {
     };
     NSWorkspaceOpenConfiguration *c = [NSWorkspaceOpenConfiguration configuration];
     if ([url.pathExtension isEqualToString:@"app"]) [NSWorkspace.sharedWorkspace openApplicationAtURL:url configuration:c completionHandler:done];
-    else [NSWorkspace.sharedWorkspace openURL:url configuration:c completionHandler:done];
+    else {
+        // A page opens in the browser the person is already using.
+        NSURL *here = !url.isFileURL && is_browser(g.app) ? [NSRunningApplication runningApplicationWithProcessIdentifier:g.app].bundleURL : nil;
+        if (here) [NSWorkspace.sharedWorkspace openURLs:@[ url ] withApplicationAtURL:here configuration:c completionHandler:done];
+        else [NSWorkspace.sharedWorkspace openURL:url configuration:c completionHandler:done];
+    }
 
     CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + 15;
     while (dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC))) {
@@ -889,7 +1171,13 @@ static NSString *do_scroll(Go g, NSDictionary *a) {
     CGPoint p = CGPointZero;
     BOOL somewhere = rk_text(a, @"ref").length || rk_number(a, @"x");
     NSString *bad = somewhere ? place(a, @"ref", @"x", @"y", &p, NULL) : nil;
-    return bad ?: scroll(g, p, somewhere, rk_number(a, @"down").intValue, rk_number(a, @"right").intValue);
+    int down = rk_number(a, @"down").intValue;
+    if (bad) return bad;
+    if (straight_to && down && scroll_quietly(g, somewhere ? p : middle_of_window(g), down * 40.0, &bad)) return bad;
+    way = "mouse";
+    bad = scroll(g, p, somewhere, down, rk_number(a, @"right").intValue);
+    // macOS drops the mouse wheel here, so "done" would not be true.
+    return bad ?: straight_to ? @"This could not be scrolled. macOS lets Rakta control only some apps, and drops its mouse wheel." : nil;
 }
 
 static NSString *do_drag(Go g, NSDictionary *a) {
@@ -936,7 +1224,10 @@ void rk_act(uint64_t number, const uint8_t *json, size_t len) {
         NSRunningApplication *app = rk_target_app();
         Go g = { now, app.processIdentifier };
         rk_screen_step_begins();
+        way = "-";
         NSString *problem = run(g, a, app);
+        // The kind of step and how it went. Never what was typed or pressed.
+        fprintf(stderr, "step %s by %s: %s\n", rk_text(a, @"do").UTF8String ?: "?", way, !problem ? "ok" : problem == STOPPED ? "stopped" : problem == LOCKED ? "not allowed" : "did not work");
         if (problem == LOCKED || problem == NEEDS_ALL) {
             BOOL all = problem == NEEDS_ALL;
             rk_post(@{ @"kind": @"locked", @"id": @(number), @"app": all ? @"" : app.localizedName ?: @"this app",

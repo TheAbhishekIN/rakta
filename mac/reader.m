@@ -2,6 +2,7 @@
 //
 // Names are only good until the next read. What a password field holds is never read.
 #import "shared.h"
+#include <stdatomic.h>
 
 #define MOST_ITEMS 260
 #define MOST_DEPTH 45
@@ -30,11 +31,13 @@ NSRunningApplication *rk_target_app(void) {
     }
 }
 
+static void prepare_pages(NSRunningApplication *app);
+
 // Remembers the person's app from the start, so opening Settings does not lose it.
 void rk_follow_front_app(void) {
     (void)rk_target_app();
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
-        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)rk_target_app(); }];
+        queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { prepare_pages(rk_target_app()); }];
 }
 
 #pragma mark - One element
@@ -54,6 +57,7 @@ AXUIElementRef rk_copy_app(pid_t pid) {
 }
 
 id rk_ax(AXUIElementRef e, CFStringRef name) {
+    if (!e) return nil;
     CFTypeRef v = NULL;
     return AXUIElementCopyAttributeValue(e, name, &v) == kAXErrorSuccess ? CFBridgingRelease(v) : nil;
 }
@@ -313,29 +317,78 @@ static RKReading *read_once(AXUIElementRef app, id front, id main) {
     return r;
 }
 
-// Chrome, Electron and similar apps only describe their pages when asked to.
-static BOOL is_chromium(NSURL *bundle) {
-    NSString *own = [bundle.lastPathComponent.stringByDeletingPathExtension stringByAppendingString:@" Framework.framework"];
-    NSArray *known = @[ @"Electron Framework.framework", @"Chromium Embedded Framework.framework", @"Chromium Framework.framework", @"ArcCore.framework", own ?: @"" ];
+// Chrome, Electron and similar apps only describe their pages when asked to, each kind with its
+// own word. Chrome does not know Electron's word, and says nothing about it.
+static CFStringRef word_for_pages(NSURL *bundle) {
     NSString *folder = [bundle.path stringByAppendingPathComponent:@"Contents/Frameworks"];
-    for (NSString *name in folder ? known : @[])
-        if ([NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:name]]) return YES;
-    return NO;
+    BOOL (^has)(NSString *) = ^BOOL(NSString *name) {
+        return [NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:[name stringByAppendingString:@" Framework.framework"]]];
+    };
+    if (!folder) return NULL;
+    if (has(@"Electron")) return CFSTR("AXManualAccessibility");
+    NSString *own = bundle.lastPathComponent.stringByDeletingPathExtension;
+    BOOL arc = [NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:@"ArcCore.framework"]];
+    return arc || has(@"Chromium") || has(@"Chromium Embedded") || has(own ?: @"-") ? CFSTR("AXEnhancedUserInterface") : NULL;
 }
-// Answers YES the first time it asks this app.
-static BOOL ask_for_pages(AXUIElementRef app, NSRunningApplication *which) {
-    static NSMutableDictionary<NSNumber *, NSString *> *asked; // reader queue only
-    if (!asked) asked = [NSMutableDictionary dictionary];
-    NSString *name = which.bundleIdentifier ?: @"";
-    if ([asked[@(which.processIdentifier)] isEqualToString:name]) return NO;
-    asked[@(which.processIdentifier)] = name;
-    AXUIElementSetAttributeValue(app, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-    return YES;
+
+static NSMutableDictionary<NSNumber *, NSNumber *> *asked_at; // app: when. Reader queue only.
+static _Atomic bool sharing;
+
+static dispatch_queue_t reader(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("rakta.reader", DISPATCH_QUEUE_SERIAL);
+        asked_at = [NSMutableDictionary dictionary];
+    });
+    return q;
+}
+
+// Seconds since this app was asked, asking it now if that has not happened yet.
+static double ask_for_pages(NSRunningApplication *which, CFStringRef word, BOOL again) {
+    NSNumber *pid = @(which.processIdentifier), *when = asked_at[pid];
+    double now = CFAbsoluteTimeGetCurrent();
+    if (when && !(again && now - when.doubleValue > 8)) return now - when.doubleValue;
+    AXUIElementRef app = rk_copy_app(which.processIdentifier);
+    AXError bad = AXUIElementSetAttributeValue(app, word, kCFBooleanTrue);
+    CFRelease(app);
+    fprintf(stderr, "asked %s to describe its pages: %d\n", which.bundleIdentifier.UTF8String ?: "?", bad);
+    asked_at[pid] = @(now);
+    return 0;
+}
+
+// Chrome needs about two seconds to get ready, so it is asked as soon as it comes to the front.
+static void prepare_pages(NSRunningApplication *app) {
+    if (!atomic_load(&sharing) || !app) return;
+    dispatch_async(reader(), ^{
+        CFStringRef word = word_for_pages(app.bundleURL);
+        if (word && rk_may_control(app)) ask_for_pages(app, word, NO);
+    });
+}
+
+// Describing pages costs a browser some work, so it ends when the bar closes.
+void rk_share_pages(BOOL on) {
+    atomic_store(&sharing, on);
+    if (on) { prepare_pages(rk_target_app()); return; }
+    dispatch_block_t end = dispatch_block_create(0, ^{
+        for (NSNumber *pid in asked_at) {
+            CFStringRef word = word_for_pages([NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue].bundleURL);
+            if (!word) continue;
+            AXUIElementRef app = rk_copy_app(pid.intValue);
+            AXUIElementSetAttributeValue(app, word, kCFBooleanFalse);
+            CFRelease(app);
+        }
+        [asked_at removeAllObjects];
+    });
+    dispatch_async(reader(), end);
+    dispatch_block_wait(end, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)); // Rakta may be about to quit
 }
 
 static RKReading *read_app(NSRunningApplication *which, NSString **title, BOOL *blocked) {
     AXUIElementRef app = rk_copy_app(which.processIdentifier);
-    BOOL chromium = is_chromium(which.bundleURL), first = chromium && ask_for_pages(app, which);
+    CFAbsoluteTime began = CFAbsoluteTimeGetCurrent();
+    CFStringRef word = rk_may_control(which) ? word_for_pages(which.bundleURL) : NULL;
+    double asked = word ? ask_for_pages(which, word, NO) : 0;
     CFTypeRef found = NULL;
     *blocked = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &found) == kAXErrorAPIDisabled || !rk_may_control(which);
     id front = CFBridgingRelease(found), main = rk_ax(app, kAXMainWindowAttribute);
@@ -345,23 +398,24 @@ static RKReading *read_app(NSRunningApplication *which, NSString **title, BOOL *
         id t = rk_ax((__bridge AXUIElementRef)w, kAXTitleAttribute);
         if ([t isKindOfClass:NSString.class] && [t length]) *title = t;
     }
-    CFAbsoluteTime give_up = CFAbsoluteTimeGetCurrent() + 0.3;
     RKReading *r = read_once(app, front, main);
     // The page may need a moment before it describes itself.
-    while (chromium && (r.empty_page || (first && !r.saw_page)) && CFAbsoluteTimeGetCurrent() < give_up) {
-        usleep(50000);
+    if (word && !r.saw_page && front && asked > 8) asked = ask_for_pages(which, word, YES); // something switched it off
+    double wait = asked < 4 ? 4 - asked : 0.3;
+    while (word && front && (r.empty_page || !r.saw_page) && CFAbsoluteTimeGetCurrent() - began < wait) {
+        usleep(80000);
         r = read_once(app, front, main);
     }
+    // What was seen, never what it says.
+    fprintf(stderr, "read %s: %d items, page %s, cut %s, %.0f ms\n", which.bundleIdentifier.UTF8String ?: "?", r.count,
+            !word ? "-" : r.empty_page ? "empty" : r.saw_page ? "yes" : "no", r.cut ? "yes" : "no", (CFAbsoluteTimeGetCurrent() - began) * 1000);
     CFRelease(app);
     return r;
 }
 
 void rk_read_app(uint64_t number) {
     NSRunningApplication *app = rk_target_app();
-    static dispatch_queue_t q;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ q = dispatch_queue_create("rakta.reader", DISPATCH_QUEUE_SERIAL); });
-    dispatch_async(q, ^{
+    dispatch_async(reader(), ^{
         NSString *title = nil;
         BOOL blocked = NO;
         RKReading *r = app ? read_app(app, &title, &blocked) : new_reading();

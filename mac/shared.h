@@ -41,6 +41,7 @@ void rk_screen_step_begins(void);                                   // hands.m s
 
 // reader.m
 void rk_follow_front_app(void);
+void rk_share_pages(BOOL on);                                       // asks browsers to describe their pages
 NSRunningApplication *rk_target_app(void);
 AXUIElementRef rk_copy_app(pid_t pid) CF_RETURNS_RETAINED;          // gives up on apps that hang
 AXUIElementRef rk_copy_whole_mac(void) CF_RETURNS_RETAINED;

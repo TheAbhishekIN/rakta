@@ -12,6 +12,10 @@
 - (void)quit:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
     dispatch_async(dispatch_get_main_queue(), ^{ rk_quit(); }); // after the answer has gone out
 }
+- (void)reopen:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    fprintf(stderr, "opened from the Dock\n");
+    rk_post(@{ @"kind": @"menu", @"text": @"show" });
+}
 @end
 
 static NSStatusItem *item;
@@ -26,15 +30,28 @@ static void add(NSMenu *menu, NSString *title, NSString *what, NSString *key) {
     m.representedObject = what;
 }
 
+// The Dock's Quit, logging out, and a click on the Dock icon. AppKit has its own answers, but
+// Blood's windows do not run AppKit's event loop, and without it nothing happens. AppKit puts its
+// answers back now and then, so these are set again every two seconds.
+static void answer_dock(void) {
+    static dispatch_source_t again;
+    again = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(again, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
+    dispatch_source_set_event_handler(again, ^{
+        NSAppleEventManager *all = NSAppleEventManager.sharedAppleEventManager;
+        [all setEventHandler:target andSelector:@selector(quit:reply:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
+        [all setEventHandler:target andSelector:@selector(reopen:reply:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+    });
+    dispatch_resume(again);
+}
+
 void rk_menubar_start(void) {
     if (item) return;
     rk_follow_front_app();
     watch_dragging();
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     target = [RKMenu new];
-    // Blood's windows do not end the app when macOS asks: the Dock's Quit, or logging out.
-    [NSAppleEventManager.sharedAppleEventManager setEventHandler:target andSelector:@selector(quit:reply:)
-                                                   forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
+    answer_dock();
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     NSMenu *menu = [NSMenu new];
     add(menu, @"Talk to Rakta", @"listen", @"");
@@ -97,7 +114,8 @@ static NSRect stay_there(id self, SEL _cmd, NSRect wanted, NSScreen *screen) { r
 static BOOL may_take_keys(NSWindow *self, SEL _cmd) { return !self.ignoresMouseEvents && ![self.title isEqualToString:@"Rakta"]; }
 
 static NSWindow *bar_window(void) {
-    for (NSWindow *w in NSApp.windows) if ([w.title isEqualToString:@"Rakta"]) return w;
+    // A bar that was closed stays in this list for a while, with the same title.
+    for (NSWindow *w in NSApp.windows) if (w.visible && [w.title isEqualToString:@"Rakta"]) return w;
     return nil;
 }
 
@@ -113,40 +131,57 @@ void rk_place_bar(double left, double top) {
 }
 
 // The bar can be dragged by any part of it. A press that does not move stays a normal click.
+// Blood's windows keep the "mouse was dragged" events to themselves, so after a press this
+// follows the pointer until the button is let go.
+static NSPoint grabbed;
+static BOOL dragging;
+static dispatch_source_t following;
+
+static void let_bar_go(NSWindow *w) {
+    if (following) dispatch_source_cancel(following);
+    following = nil;
+    if (!dragging) return;
+    dragging = NO;
+    if (!w) return;
+    NSRect room = (w.screen ?: NSScreen.mainScreen).visibleFrame, f = w.frame;
+    f.origin.x = MIN(MAX(f.origin.x, NSMinX(room) + 6), NSMaxX(room) - f.size.width - 6);
+    CGFloat top = MIN(MAX(NSMaxY(f), NSMinY(room) + 60), NSMaxY(room) - 6);
+    rk_post(@{ @"kind": @"bar_moved", @"left": @(f.origin.x), @"top": @(top) });
+}
+
+static void follow_pointer(NSEvent *press) {
+    NSWindow *w = bar_window();
+    if (!w) return;
+    if (!(NSEvent.pressedMouseButtons & 1)) { let_bar_go(w); return; } // let go outside the bar
+    NSPoint mouse = NSEvent.mouseLocation, to = NSMakePoint(mouse.x - grabbed.x, mouse.y - grabbed.y);
+    if (!dragging && hypot(to.x - w.frame.origin.x, to.y - w.frame.origin.y) < 4) return;
+    if (!dragging) {
+        dragging = YES;
+        // Ends the press far outside every button, so letting go does not click one.
+        [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(-5000, -5000) modifierFlags:0 timestamp:press.timestamp
+            windowNumber:w.windowNumber context:nil eventNumber:press.eventNumber clickCount:1 pressure:0] atStart:YES];
+    }
+    if (!NSEqualPoints(w.frame.origin, to)) [w setFrameOrigin:to];
+}
+
 static void watch_dragging(void) {
-    static NSPoint grabbed;
-    static BOOL pressed, dragging;
-    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp handler:^NSEvent *(NSEvent *e) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp handler:^NSEvent *(NSEvent *e) {
         NSWindow *w = bar_window();
-        NSPoint mouse = NSEvent.mouseLocation;
         if (e.type == NSEventTypeLeftMouseDown) {
-            pressed = w && e.window == w;
-            dragging = NO;
+            let_bar_go(w);
+            if (!w || e.window != w) return e;
+            NSPoint mouse = NSEvent.mouseLocation;
             grabbed = NSMakePoint(mouse.x - w.frame.origin.x, mouse.y - w.frame.origin.y);
+            following = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+            dispatch_source_set_timer(following, DISPATCH_TIME_NOW, 8 * NSEC_PER_MSEC, NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(following, ^{ follow_pointer(e); });
+            dispatch_resume(following);
             return e;
         }
-        if (!pressed || !w) return e;
-        if (e.type == NSEventTypeLeftMouseDragged) {
-            NSPoint to = NSMakePoint(mouse.x - grabbed.x, mouse.y - grabbed.y);
-            if (!dragging && hypot(to.x - w.frame.origin.x, to.y - w.frame.origin.y) < 4) return e;
-            if (!dragging) {
-                dragging = YES;
-                // Ends the press far outside every button, so letting go does not click one.
-                [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(-5000, -5000) modifierFlags:0 timestamp:e.timestamp
-                    windowNumber:w.windowNumber context:nil eventNumber:e.eventNumber clickCount:1 pressure:0] atStart:YES];
-            }
-            [w setFrameOrigin:to];
-            return nil;
-        }
-        if (dragging && e.locationInWindow.x < -4000) return e; // the end we made above
-        pressed = NO;
-        if (!dragging) return e;
-        dragging = NO;
-        NSRect room = (w.screen ?: NSScreen.mainScreen).visibleFrame, f = w.frame;
-        f.origin.x = MIN(MAX(f.origin.x, NSMinX(room) + 6), NSMaxX(room) - f.size.width - 6);
-        CGFloat top = MIN(MAX(NSMaxY(f), NSMinY(room) + 60), NSMaxY(room) - 6);
-        rk_post(@{ @"kind": @"bar_moved", @"left": @(f.origin.x), @"top": @(top) });
-        return nil;
+        if (e.locationInWindow.x < -4000) return e; // the end we made above
+        BOOL moved = dragging;
+        let_bar_go(w);
+        return moved ? nil : e;
     }];
 }
 
@@ -171,6 +206,7 @@ void rk_raise_bar(void) {
 void rk_show_self(void) { [NSApp activateIgnoringOtherApps:YES]; }
 void rk_quit(void) {
     rk_log_clean_end();
+    rk_share_pages(NO);
     exit(0);
 }
 

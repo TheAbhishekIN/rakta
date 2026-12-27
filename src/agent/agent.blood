@@ -388,6 +388,11 @@ priv fn failed(mut a: Agent, line: str, mut out: Vec<Effect>) {
 pub fn Agent.acted(mut a: Agent, id: u64, ok: bool, problem: str, now: u64, mut out: Vec<Effect>) {
     if id != a.act_id || id == 0 { return }
     a.act_id = 0
+    if !ok && a.quick && problem.starts_with("The page is already") {
+        out.push(.Say(problem.clone()))
+        finish(mut a, .Done, mut out)
+        return
+    }
     if !ok { failed(mut a, "Did not work: ${a.current}. $problem", mut out); return }
     a.failures = 0
     note(mut a, "Done: ${a.current}")

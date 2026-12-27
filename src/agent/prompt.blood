@@ -28,7 +28,7 @@ pub const RULES: str = """
 
     How to work:
     - Prefer keyboard shortcuts, menus, open and refs over places in the picture.
-    - For any web page, use open with its full address, never the address bar. To search a site, put the words in the address, such as https://www.youtube.com/results?search_query=standup+comedy or https://www.google.com/search?q=weather.
+    - For any web page, use open with its full address, never the address bar, even when the site is already open. To search a site, put the words in the address, such as https://www.youtube.com/results?search_query=standup+comedy or https://www.google.com/search?q=weather.
     - Put steps together only while you are sure what the screen will look like. After opening something, switching pages or anything that loads, stop writing: you will see the new screen.
     - Refs are only good for this turn.
     - After each turn you are told if nothing on the screen changed. Then the step did not work. Never repeat it. Try another way.
@@ -75,6 +75,7 @@ priv fn message(a: Agent) -> str {
     if !sees { out.push("There is no picture this time. Use the list.\n") }
     else if a.grid { out.push("Places in the picture go from 0,0 at its top left corner to 1000,1000 at its bottom right corner, whatever its size.\n") }
     else { out.push("The picture is ${p.w.to_i64()} wide and ${p.h.to_i64()} high.\n") }
+    if a.weak_hands { out.push("macOS lets Rakta control only some apps, so keys and clicks on a place in the picture may do nothing. Use refs, open and menu. After typing in a search field, click its Search button by ref.\n") }
     if !r.dialog_text.is_empty() { out.push("A dialog is in front. It says ${std.json.encode(r.dialog_text)}\n") }
     if r.blocked { out.push("macOS has not allowed Rakta to control ${r.app} yet. If the request needs it, do the step anyway: Rakta then asks the person. Opening apps, and the play and volume keys, work without it.\n") }
     else if r.items.is_empty() { out.push(if sees { "This app does not list its items. Use the picture and the keyboard.\n" } else { "This app does not list its items. Only open, menu, press and type can work.\n" }) }
