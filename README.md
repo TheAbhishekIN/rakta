@@ -81,3 +81,7 @@ Some ideas, such as checking that a step really changed the screen, come from st
 ## Finding your way around
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Run the tests with `blood test --engine native`.
+
+## License
+
+[MIT](LICENSE)
