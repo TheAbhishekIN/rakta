@@ -1,0 +1,152 @@
+/// Carries out what the agent decided.
+namespace rakta.app
+
+const MOST_MARKS: u64 = 24
+/// How long a drawing stays. Long texts stay longer.
+const MARK_STAYS_MS: i64 = 12_000
+
+pub fn carry_out(mut s: App, move effects: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    for e in move effects {
+        match move e {
+            .Look { id } => rakta.mac.Mac.read_app(id)
+            .AskModel { id, message, picture } => {
+                let simple = s.request.simple && s.request.model == s.settings.model()
+                s.request = Request { id, message: message.clone(), picture, simple, model: s.settings.model() }
+                send_request(mut s)
+            }
+            .CancelModel { id } => rakta.mac.Mac.http_cancel(id)
+            .Act { id, action } => {
+                s.just_opened_something = action.do == "open" || action.do == "menu"
+                point_at(mut s, action, mut cmds)
+                rakta.mac.Mac.act(id, std.json.encode(action))
+            }
+            .AskControl { bundle } => rakta.mac.Mac.ask_permission(if bundle.is_empty() { "control" } else { "control:$bundle" })
+            .StopHands => rakta.mac.Mac.stop_hands()
+            .WaitQuiet { id } => {
+                // A new app or page often needs a moment before anything on the screen moves.
+                let quiet: u64 = if s.just_opened_something || !s.permissions.screen { 500 } else if s.settings.fastest { 110 } else { 180 }
+                s.just_opened_something = false
+                rakta.mac.Mac.wait_quiet(id, quiet, if s.settings.fastest { 1_000 } else { 1_600 })
+            }
+            .Wake { ms } => cmds.after(std.time.millis(ms.to_i64()), .Tick)
+            .Say { text } => say(mut s, text)
+            .Draw { action } => {
+                if has_place(s, action) {
+                    // The oldest drawing makes room.
+                    if s.marks.len() >= MOST_MARKS { let _ = s.marks.remove(0) ?? Mark { shape: "" } }
+                    s.marks_made += 1
+                    let m = mark(s, action)
+                    fly_to(mut s, m.x + m.w, m.y + m.h)
+                    cmds.after(std.time.millis(30), .ShowMarks)
+                    cmds.after(std.time.millis(MARK_STAYS_MS + m.text.len().to_i64() * 70), .FadeMark(m.id))
+                    s.marks.push(move m)
+                }
+            }
+            .ClearDrawings => s.marks.clear()
+            .Restyle { text, back } => {
+restyle(mut s, text, back)
+            }
+            .Finished { how } => {
+                s.ended = .Some(how)
+                s.heard = ""
+                s.endings += 1
+                cmds.after(std.time.millis(4_000), .Rested(s.endings))
+            }
+        }
+    }
+    show_state(s)
+}
+
+/// New colors, but only if words stay easy to read on them.
+priv fn restyle(mut s: App, text: str, back: str) needs { rakta.mac.Mac } {
+    let ink = if rakta.screens.color(text) is .Some(_) { text.clone() } else { s.settings.text_color.clone() }
+    let paper = if rakta.screens.color(back) is .Some(_) { back.clone() } else { s.settings.back_color.clone() }
+    if rakta.screens.color(ink) is .Some(i) && rakta.screens.color(paper) is .Some(p) && rakta.screens.contrast(i, p) < 4.5 {
+        let better = rakta.screens.readable_on(p)
+        ink = if better.r > 0.5 { "#ffffff" } else { "#000000" }
+    }
+    s.settings.text_color = move ink
+    s.settings.back_color = move paper
+    save(s)
+}
+
+/// A drawing about an item that is not there would land in the corner of the screen.
+priv fn has_place(s: App, a: rakta.agent.Action) -> bool {
+    if a.x is .Some(_) { return true }
+    if a.ref is .Some(ref) { return s.agent.reading.find(ref) is .Some(_) }
+    false
+}
+
+priv fn fly_to(mut s: App, x: f32, y: f32) {
+    s.cursor_climbs = y < s.cursor_y
+    s.cursor_x = x
+    s.cursor_y = y
+}
+
+/// Moves Rakta's cursor to where it acts. A click also makes a splash, so the person can follow it.
+priv fn point_at(mut s: App, a: rakta.agent.Action, mut cmds: ui.Cmds<Msg>) {
+    let p = s.agent.picture
+    let place = p.to_desktop(a.x ?? 0.0, a.y ?? 0.0)
+    if a.x is .None {
+        if s.agent.reading.target(a, p) is .Some(item) { place = (item.x + item.w / 2.0, item.y + item.h / 2.0) } else { return }
+    }
+    fly_to(mut s, (place.0 - s.area.x).to_f32(), (place.1 - s.area.y).to_f32())
+    if a.do != "click" { return }
+    s.marks_made += 1
+    s.ping = .Some(Mark { shape: "ping", id: s.marks_made, x: s.cursor_x, y: s.cursor_y })
+    // The splash comes when the drop lands.
+    cmds.after(std.time.millis(210), .ShowMarks)
+}
+
+pub fn say(mut s: App, text: str) needs { rakta.mac.Mac } {
+    s.reply = text.clone()
+    if s.settings.speak { rakta.mac.Mac.speak(text) }
+}
+
+pub fn save(s: App) needs { rakta.mac.Mac } { rakta.mac.Mac.settings_save(std.json.encode(s.settings)) }
+
+pub fn show_state(s: App) needs { rakta.mac.Mac } {
+    let state = if s.agent.phase == .Asking { "asking" } else if s.agent.busy() { "working" } else if s.listening { "listening" } else { "idle" }
+    rakta.mac.Mac.menubar_state(state)
+}
+
+pub fn send_request(mut s: App) needs { rakta.mac.Mac } {
+    let p = s.provider()
+    s.request.format = p.format
+    s.request.body = ""
+    s.request.problem = ""
+    s.request.began = false
+    // A step that went wrong is worth a moment of thought. The rest is not worth the wait.
+    let thinking = if s.request.simple { rakta.providers.Thinking.Usual } else if s.settings.fastest && !s.agent.in_trouble() { rakta.providers.Thinking.Least } else { rakta.providers.Thinking.Little }
+    let json = rakta.providers.ask(p, s.settings.model(), rakta.agent.RULES, s.request.message, s.request.picture, thinking)
+    rakta.mac.Mac.http_send(s.request.id, json)
+}
+
+/// From the model's drawing step to a place on the overlay.
+pub fn mark(s: App, a: rakta.agent.Action) -> Mark {
+    let p = s.agent.picture
+    let left = s.area.x
+    let top = s.area.y
+    let m = Mark { id: s.marks_made, shape: (a.shape ?? "circle").clone(), text: (a.text ?? "").clone(), color: (a.color ?? "").clone() }
+    if s.agent.reading.target(Action_ref_only(a), p) is .Some(item) {
+        m.x = (item.x - left).to_f32()
+        m.y = (item.y - top).to_f32()
+        m.w = item.w.to_f32()
+        m.h = item.h.to_f32()
+    } else {
+        let from = p.to_desktop(a.x ?? 0.0, a.y ?? 0.0)
+        let far = p.to_desktop((a.x ?? 0.0) + (a.w ?? 0.0), (a.y ?? 0.0) + (a.h ?? 0.0))
+        m.x = (from.0 - left).to_f32()
+        m.y = (from.1 - top).to_f32()
+        m.w = (far.0 - from.0).to_f32()
+        m.h = (far.1 - from.1).to_f32()
+    }
+    let to = p.to_desktop(a.to_x ?? 0.0, a.to_y ?? 0.0)
+    if a.to_ref is .Some(ref) && s.agent.reading.find(ref) is .Some(item) { to = (item.x + item.w / 2.0, item.y + item.h / 2.0) }
+    m.to_x = (to.0 - left).to_f32()
+    m.to_y = (to.1 - top).to_f32()
+    m
+}
+
+/// Drawing at x, y means that exact place, not the item under it.
+priv fn Action_ref_only(a: rakta.agent.Action) -> rakta.agent.Action { rakta.agent.Action { ref: a.ref.clone() } }

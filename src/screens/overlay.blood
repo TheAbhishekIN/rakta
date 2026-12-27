@@ -1,0 +1,167 @@
+/// The clear layer over the whole screen. Rakta draws here, and the mouse passes through it.
+namespace rakta.screens
+
+pub fn overlay(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    let w = s.area.wide.to_f32()
+    let h = s.area.high.to_f32()
+    let working = v.spring("working", if s.agent.busy() { 1.0 } else { 0.0 }, motion.REFLOW)
+    let quick = if s.calm { motion.INSTANT } else { motion.GLIDE }
+    let slow = if s.calm { motion.INSTANT } else { FLOWS }
+    let across = if s.cursor_climbs { slow } else { quick }
+    let height = if s.cursor_climbs { quick } else { slow }
+    let x = v.spring("x", s.cursor_x, across)
+    let y = v.spring("y", s.cursor_y, height)
+    // The trail follows the same way, a little later.
+    let tail_x = v.spring("tail_x", s.cursor_x, if s.calm { motion.INSTANT } else { TRAILS })
+    let tail_y = v.spring("tail_y", s.cursor_y, if s.calm { motion.INSTANT } else { TRAILS })
+    let thinking = v.spring("thinking", if s.agent.phase == .Thinking || s.agent.phase == .Looking { 1.0 } else { 0.0 }, motion.REFLOW)
+    let splashed: f32 = 1.0
+    if s.ping is .Some(p) { splashed = v.spring("ping${p.id}", if p.shown { 1.0 } else { 0.0 }, motion.REFLOW) }
+    let drawn: Vec<f32> = []
+    for m in s.marks { drawn.push(v.spring("mark${m.id}", if m.shown { 1.0 } else { 0.0 }, motion.DRIFT)) }
+    v.zstack_box(ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.canvas_static("glow", ui.Size { w, h }) { mut c => glow(mut c, w, h, 0.42 * working) }
+        for i in 0..s.marks.len() {
+            let m = s.marks[i]
+            let t = drawn[i]
+            v.stack_at("mark", m.id, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.canvas_static("shape", ui.Size { w, h }) { mut c => shape(mut c, m, t) }
+                note(s, m, t, mut v)
+            }
+        }
+        v.canvas_static("cursor", ui.Size { w, h }) { mut c =>
+            if s.ping is .Some(p) { splash(mut c, p.x, p.y, splashed) }
+            if working > 0.02 {
+                trail(mut c, x, y, tail_x, tail_y, working)
+                cursor(mut c, x, y, tail_x, splashed, working)
+            }
+        }
+        if thinking > 0.02 && working > 0.02 && !s.calm { pulse(x, y, thinking * working, mut v) }
+    }
+}
+
+/// The slower side of a curved flight, and the trail behind it.
+const FLOWS: motion.Token = motion.Token { enter: motion.Spring { duration: 0.4, bounce: 0.0 }, exit: motion.Spring { duration: 0.4, bounce: 0.0 } }
+const TRAILS: motion.Token = motion.Token { enter: motion.Spring { duration: 0.55, bounce: 0.0 }, exit: motion.Spring { duration: 0.55, bounce: 0.0 } }
+
+const PULSE: f32 = 90.0
+
+/// Rings that leave the drop with each heartbeat while the model thinks, so a wait never looks frozen.
+priv fn pulse(x: f32, y: f32, alpha: f32, mut v: ui.View<rakta.app.Msg>) {
+    v.col("pulse", ui.Box { h: .Fill, pad: ui.Insets { left: x + 11.0 - PULSE / 2.0, top: y + 15.0 - PULSE / 2.0 } }) { mut v =>
+        v.canvas("rings", ui.Size { w: PULSE, h: PULSE }) { mut c, t =>
+            let p = t.cycle_ms(1_050)
+            let st = ui.canvas.StrokeStyle { width: 2.5 * (1.0 - p) + 0.5, ink: red().with_alpha(0.55 * (1.0 - p) * alpha) }
+            c.arc(at(PULSE / 2.0, PULSE / 2.0), 17.0 + 24.0 * p, 0.0, motion.TAU, st)
+        }
+    }
+}
+
+/// A soft red light along the edges shows that Rakta is using the Mac.
+priv fn glow(mut c: ui.canvas.Ctx, w: f32, h: f32, strong: f32) {
+    if strong < 0.01 { return }
+    let deep: f32 = 20.0
+    let outer: [ui.canvas.Pt; 4] = [at(0.0, 0.0), at(w, 0.0), at(w, h), at(0.0, h)]
+    let inner: [ui.canvas.Pt; 4] = [at(deep, deep), at(w - deep, deep), at(w - deep, h - deep), at(deep, h - deep)]
+    let on = red().with_alpha(strong)
+    let off = red().with_alpha(0.0)
+    for i in 0u64..4 {
+        let n = (i + 1) % 4
+        c.tri(outer[i], outer[n], inner[i], on, on, off, 0)
+        c.tri(inner[i], outer[n], inner[n], off, on, off, 0)
+    }
+}
+
+priv fn at(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+/// How much of part `i` of `n` parts is drawn when the whole drawing is at `t`.
+priv fn part(t: f32, i: u64, n: u64) -> f32 {
+    let p = t * n.to_f32() - i.to_f32()
+    if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+}
+
+priv fn outline(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, t: f32, st: ui.canvas.StrokeStyle) {
+    let p: [ui.canvas.Pt; 5] = [at(x, y), at(x + w, y), at(x + w, y + h), at(x, y + h), at(x, y)]
+    for i in 0u64..4 { if part(t, i, 4) > 0.0 { c.line(p[i], p[i + 1], st.sliced(0.0, part(t, i, 4))) } }
+}
+
+/// An ellipse from four curves.
+priv fn ellipse(mut c: ui.canvas.Ctx, cx: f32, cy: f32, rx: f32, ry: f32, t: f32, st: ui.canvas.StrokeStyle) {
+    let kx = rx * 0.5523
+    let ky = ry * 0.5523
+    if part(t, 0, 4) > 0.0 { c.cubic_bezier(at(cx, cy - ry), at(cx + kx, cy - ry), at(cx + rx, cy - ky), at(cx + rx, cy), st.sliced(0.0, part(t, 0, 4))) }
+    if part(t, 1, 4) > 0.0 { c.cubic_bezier(at(cx + rx, cy), at(cx + rx, cy + ky), at(cx + kx, cy + ry), at(cx, cy + ry), st.sliced(0.0, part(t, 1, 4))) }
+    if part(t, 2, 4) > 0.0 { c.cubic_bezier(at(cx, cy + ry), at(cx - kx, cy + ry), at(cx - rx, cy + ky), at(cx - rx, cy), st.sliced(0.0, part(t, 2, 4))) }
+    if part(t, 3, 4) > 0.0 { c.cubic_bezier(at(cx - rx, cy), at(cx - rx, cy - ky), at(cx - kx, cy - ry), at(cx, cy - ry), st.sliced(0.0, part(t, 3, 4))) }
+}
+
+/// Draws the part of a drawing that is there at `t`, from 0 to 1.
+priv fn shape(mut c: ui.canvas.Ctx, m: rakta.app.Mark, t: f32) {
+    if t < 0.01 { return }
+    let st = ui.canvas.StrokeStyle { width: 5.0, ink: color(m.color) ?? red(), caps: 1 }
+    match m.shape {
+        "text" => {}
+        "box" => outline(mut c, m.x - 6.0, m.y - 6.0, m.w + 12.0, m.h + 12.0, t, st)
+        "underline" => c.line(at(m.x, m.y + m.h + 5.0), at(m.x + m.w, m.y + m.h + 5.0), st.sliced(0.0, t))
+        "line" => c.line(at(m.x, m.y), at(m.to_x, m.to_y), st.sliced(0.0, t))
+        "arrow" => arrow(mut c, m, t, st)
+        _ => {
+            let rx = if m.w < 24.0 { 24.0 } else { m.w / 2.0 + 16.0 }
+            let ry = if m.h < 24.0 { 24.0 } else { m.h / 2.0 + 13.0 }
+            ellipse(mut c, m.x + m.w / 2.0, m.y + m.h / 2.0, rx, ry, t, st)
+        }
+    }
+}
+
+/// A slightly bent arrow, as a hand would draw it. The head comes last.
+priv fn arrow(mut c: ui.canvas.Ctx, m: rakta.app.Mark, t: f32, st: ui.canvas.StrokeStyle) {
+    // With only an item to point at, the arrow comes from the upper left.
+    let given = m.to_x > 0.0 || m.to_y > 0.0
+    let tip = if given { at(m.to_x, m.to_y) } else { at(m.x, m.y + m.h / 2.0) }
+    let tail = if given { at(m.x + m.w / 2.0, m.y + m.h / 2.0) } else { at(m.x - 90.0, m.y - 60.0) }
+    let far = tail.dist(tip)
+    if far < 1.0 { return }
+    let bend = at((tail.x + tip.x) / 2.0 + (tip.y - tail.y) * 0.14, (tail.y + tip.y) / 2.0 - (tip.x - tail.x) * 0.14)
+    let line = if t > 0.75 { 1.0 } else { t / 0.75 }
+    c.quad_bezier(tail, bend, tip, st.sliced(0.0, line))
+    if t <= 0.75 { return }
+    let end = bend.dist(tip)
+    let ux = (tip.x - bend.x) / end
+    let uy = (tip.y - bend.y) / end
+    let size = 20.0 * (t - 0.75) / 0.25
+    c.line(tip, at(tip.x - ux * size - uy * size * 0.62, tip.y - uy * size + ux * size * 0.62), st)
+    c.line(tip, at(tip.x - ux * size + uy * size * 0.62, tip.y - uy * size - ux * size * 0.62), st)
+}
+
+const NOTE_W: f32 = 400.0
+
+/// The words of a drawing, on a round note that grows as it is written, kept on the screen.
+priv fn note(s: rakta.app.App, m: rakta.app.Mark, t: f32, mut v: ui.View<rakta.app.Msg>) {
+    if m.text.is_empty() || t < 0.01 { return }
+    let font = ui.Font { size_pt: 17.0, face: ui.FACE_MEDIUM, line_height: 23.0 }
+    let back = if color(m.color) is .Some(own) { own } else { color(s.settings.back_color) ?? panel() }
+    let ink = if m.color.is_empty() { color(s.settings.text_color) ?? white(1.0) } else { readable_on(back) }
+
+    let whole = v.measure_text(m.text, font) + 2.0
+    let full = if whole > NOTE_W { NOTE_W } else { whole }
+    let x = keep_inside(m.x + m.w / 2.0 - full / 2.0 - 18.0, full + 36.0, s.area.wide.to_f32())
+    let below = if m.shape == "text" { m.y } else { m.y + m.h + 26.0 }
+    let y = keep_inside(below, (std.f32.ceil(whole / NOTE_W) + 1.0) * 23.0, s.area.high.to_f32())
+
+    let done = t > 0.985
+    let shown = std.text.floor_char_boundary(m.text, (m.text.len().to_f32() * t * 1.02).to_u64())
+    let words = if done { m.text.clone() } else { "${m.text[0..shown]} ●" }
+    let now = v.measure_text(words, font) + 2.0
+    let card = v.style(ui.Style { bg: .Some(back), radius: 21.0, pad: ui.Insets { left: 18.0, top: 10.0, right: 18.0, bottom: 10.0 }, shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.28 })
+    v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("card", ui.Box { style: card, w: .Fixed { pt: (if now > NOTE_W { NOTE_W } else { now }) + 36.0 } }) { mut v =>
+            v.text("text", words, v.style(ui.Style { color: .Some(ink), font }))
+        }
+    }
+}
+
+priv fn keep_inside(place: f32, size: f32, room: f32) -> f32 {
+    let most = room - 12.0 - size
+    let p = if place > most { most } else { place }
+    if p < 12.0 { 12.0 } else { p }
+}

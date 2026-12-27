@@ -1,0 +1,76 @@
+/// The AI companies Rakta can use with the person's own key.
+/// To add one that speaks the OpenAI format, add a line to PROVIDERS.
+namespace rakta.providers
+
+@derive(Copy, Eq, Show)
+pub enum Format { OpenAI, Anthropic }
+
+@derive(Eq, Show)
+pub struct Provider {
+    id: str
+    name: str
+    base: str
+    format: Format = .OpenAI
+    needs_key: bool = true
+    /// Parts of model names to prefer, best first.
+    good: Vec<str> = []
+    /// The same, for the Fastest setting.
+    fast: Vec<str> = []
+}
+
+pub fn providers() -> Vec<Provider> {
+    [
+        Provider { id: "openai", name: "OpenAI", base: "https://api.openai.com/v1", good: ["gpt-6", "gpt-5"], fast: ["luna", "nano", "mini"] }
+        Provider { id: "anthropic", name: "Anthropic", base: "https://api.anthropic.com/v1", format: .Anthropic, good: ["claude-sonnet", "claude-opus"], fast: ["claude-haiku"] }
+        Provider { id: "gemini", name: "Gemini", base: "https://generativelanguage.googleapis.com/v1beta/openai", good: ["flash", "pro"], fast: ["flash-lite", "flash"] }
+        Provider { id: "deepseek", name: "DeepSeek", base: "https://api.deepseek.com", good: ["deepseek-flash", "deepseek"], fast: ["deepseek-flash", "deepseek"] }
+        Provider { id: "kimi", name: "Kimi", base: "https://api.moonshot.ai/v1", good: ["kimi-k", "kimi"], fast: ["turbo", "kimi"] }
+        Provider { id: "muse", name: "Muse Ember", base: "https://api.meta.ai/v1", good: ["muse-ember", "muse"], fast: ["muse-ember", "muse"] }
+        Provider { id: "openrouter", name: "OpenRouter", base: "https://openrouter.ai/api/v1", good: ["anthropic/claude-sonnet", "openai/gpt"], fast: ["flash-lite", "haiku", "mini"] }
+        Provider { id: "ollama", name: "On this Mac (Ollama)", base: "http://localhost:11434/v1", needs_key: false }
+        Provider { id: "custom", name: "Other", base: "" }
+    ]
+}
+
+/// Falls back to the first provider if the id is unknown.
+pub fn provider(id: str, custom_base: str) -> Provider {
+    let found = providers().find({ p => p.id == id }) ?? Provider { id: "custom", name: "Other", base: "" }
+    if found.id == "custom" { found.base = custom_base.trim() }
+    while found.base.ends_with("/") { found.base = found.base.strip_suffix("/") ?? "" }
+    found
+}
+
+/// Some models give places on the screen from 0 to 1000, whatever the size of the picture.
+pub fn counts_to_1000(provider: str, model: str) -> bool {
+    if provider == "gemini" || provider == "deepseek" { return true }
+    let m = model.ascii_lower_str()
+    for name in ["gemini", "deepseek", "qwen3-vl", "qwen3.5", "holo-3"] { if m.contains(name) { return true } }
+    false
+}
+
+/// Models that do something other than chat.
+const NOT_CHAT: [str; 18] = [
+    "embed", "image", "audio", "tts", "whisper", "realtime", "live", "moderation", "transcribe", "dall-e", "sora", "veo", "imagen"
+    "robotics", "search", "instruct", "aqa", "guard",
+]
+
+priv fn can_chat(model: str) -> bool {
+    for part in NOT_CHAT { if model.contains(part) { return false } }
+    true
+}
+
+/// Only the models a person would want to pick, without the "models/" that Gemini adds.
+pub fn usable(models: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models {
+        let name = m.strip_prefix("models/") ?? m.clone()
+        if can_chat(name) { out.push(move name) }
+    }
+    out
+}
+
+/// A sensible first choice from the provider's own list.
+pub fn pick(models: Vec<str>, prefer: Vec<str>) -> str {
+    for want in prefer { for m in models { if m.contains(want) { return m.clone() } } }
+    if models.is_empty() { "" } else { models[0].clone() }
+}

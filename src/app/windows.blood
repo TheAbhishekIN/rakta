@@ -1,0 +1,41 @@
+/// Which windows are open right now, and where.
+namespace rakta.app
+
+pub fn shell(s: App, wake_fd: i32, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.fd(wake_fd, .MacWake)
+    if s.bar_open {
+        let h = s.bar_window
+        let place = bar_place(s)
+        // Near the bottom of the screen there is no room to grow down, so it moves up.
+        let lowest = s.area.bottom.to_f32() + 8.0
+        let y = if place.1 - h < lowest { lowest } else { place.1 - h }
+        sh.window_with(.Bar, "Rakta", ui.app.WindowSpec {
+            kind: .OverlayHud { size: ui.app.Size.new(rakta.screens.BAR_W, h), origin: .Some(ui.app.Point.new(place.0, y)), ignores_mouse: false, close: .Close }
+        })
+    }
+    if s.agent.busy() || !s.marks.is_empty() {
+        sh.window_with(.Overlay, "Rakta drawings", ui.app.WindowSpec {
+            kind: .OverlayHud {
+                size: ui.app.Size.new(s.area.wide.to_f32(), s.area.high.to_f32())
+                origin: .Some(ui.app.Point.new(s.area.x.to_f32(), s.area.bottom.to_f32()))
+                ignores_mouse: true
+            }
+        })
+    }
+    if s.settings_open {
+        sh.window_with(.Settings, "Rakta Settings", ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(620.0, 680.0), min: .Some(ui.app.Size.new(520.0, 480.0)), close: .Ask }
+        })
+        sh.on_close(.CloseSettings)
+        // Permissions are given in System Settings, so keep checking while this is open.
+        sh.every("permissions", std.time.millis(1_500), .CheckPermissions)
+    }
+}
+
+pub fn draw(w: Win, s: App, mut v: ui.View<Msg>) {
+    match w {
+        .Bar => rakta.screens.bar(s, mut v)
+        .Overlay => rakta.screens.overlay(s, mut v)
+        .Settings => rakta.screens.settings(s, mut v)
+    }
+}

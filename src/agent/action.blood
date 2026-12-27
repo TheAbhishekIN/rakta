@@ -1,0 +1,195 @@
+/// One step the model wants to take, and what Rakta knows about the screen.
+namespace rakta.agent
+
+/// One JSON object from the model, such as {"do":"click","ref":"e12"}.
+/// The same names are read by mac/hands.m.
+@derive(std.Json, Eq, Show)
+pub struct Action {
+    do: str = ""
+    ref: Option<str> = .None
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+    to_ref: Option<str> = .None
+    to_x: Option<f64> = .None
+    to_y: Option<f64> = .None
+    w: Option<f64> = .None
+    h: Option<f64> = .None
+    count: Option<i64> = .None
+    button: Option<str> = .None
+    text: Option<str> = .None
+    replace: Option<bool> = .None
+    keys: Option<str> = .None
+    down: Option<i64> = .None
+    right: Option<i64> = .None
+    path: Option<Vec<str>> = .None
+    app: Option<str> = .None
+    url: Option<str> = .None
+    ms: Option<i64> = .None
+    shape: Option<str> = .None
+    color: Option<str> = .None
+    back: Option<str> = .None
+    /// What is at x, y, in the model's words. Used when there is no ref.
+    what: Option<str> = .None
+    /// The model says this step sends, deletes, pays or is hard to undo.
+    risky: Option<bool> = .None
+    /// Use the real mouse, because pressing the item changed nothing. Set by the agent.
+    by_mouse: Option<bool> = .None
+}
+
+/// A button, field or piece of text in the app in front. Places are in screen points.
+@derive(std.Json, Eq, Show)
+pub struct Item {
+    ref: str = ""
+    role: str = ""
+    name: str = ""
+    value: str = ""
+    off: bool = false
+    focused: bool = false
+    /// Part of a dialog, sheet or open menu in front of the rest.
+    dialog: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    w: f64 = 0.0
+    h: f64 = 0.0
+}
+
+/// Everything read from the app in front.
+@derive(std.Json, Eq, Show)
+pub struct Reading {
+    app: str = ""
+    bundle: str = ""
+    window: str = ""
+    items: Vec<Item> = []
+    cut: bool = false
+    blocked: bool = false
+    /// The words of the dialog in front, such as "Delete this report?".
+    dialog_text: str = ""
+}
+
+/// The size of the screen picture, and the part of the desktop it shows.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Picture {
+    w: f64 = 0.0
+    h: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    wide: f64 = 0.0
+    high: f64 = 0.0
+    /// Where the display's lower edge is, counted up from the main display's lower edge.
+    /// Windows are placed this way.
+    bottom: f64 = 0.0
+    /// How tall the menu bar is on this display.
+    menu_bar: f64 = 0.0
+}
+
+pub fn Picture.exists(p: Picture) -> bool { p.w > 0.0 && p.h > 0.0 && p.wide > 0.0 && p.high > 0.0 }
+
+/// From a place in the picture to a place on the desktop.
+pub fn Picture.to_desktop(p: Picture, x: f64, y: f64) -> (f64, f64) {
+    if !p.exists() { return (x, y) }
+    (p.x + x / p.w * p.wide, p.y + y / p.h * p.high)
+}
+
+/// From a place on the desktop to a place in the picture.
+pub fn Picture.from_desktop(p: Picture, x: f64, y: f64) -> (f64, f64) {
+    if !p.exists() { return (x, y) }
+    ((x - p.x) / p.wide * p.w, (y - p.y) / p.high * p.h)
+}
+
+pub fn Reading.find(r: Reading, ref: str) -> Option<Item> {
+    for item in r.items { if item.ref == ref { return .Some(item.clone()) } }
+    .None
+}
+
+/// The smallest item under a place on the desktop.
+pub fn Reading.item_at(r: Reading, x: f64, y: f64) -> Option<Item> {
+    let best: Option<Item> = .None
+    let best_size: f64 = 0.0
+    for item in r.items {
+        let inside = x >= item.x && y >= item.y && x <= item.x + item.w && y <= item.y + item.h
+        let size = item.w * item.h
+        if inside && (best is .None || size < best_size) {
+            best = .Some(item.clone())
+            best_size = size
+        }
+    }
+    best
+}
+
+/// The item an action is aimed at, by its ref or by its place in the picture.
+pub fn Reading.target(r: Reading, a: Action, p: Picture) -> Option<Item> {
+    if a.ref is .Some(ref) { return r.find(ref) }
+    if a.x is .Some(x) {
+        let at = p.to_desktop(x, a.y ?? 0.0)
+        return r.item_at(at.0, at.1)
+    }
+    .None
+}
+
+/// Does this step use the mouse, the keyboard, or open something?
+pub fn Action.uses_hands(a: Action) -> bool {
+    match a.do {
+        "click" | "type" | "press" | "scroll" | "drag" | "menu" | "open" | "wait" => true
+        _ => false
+    }
+}
+
+/// Safe enough to begin while the person is still talking.
+pub fn Action.fine_while_talking(a: Action) -> bool {
+    match a.do {
+        "open" | "scroll" | "wait" | "draw" | "clear" => true
+        _ => false
+    }
+}
+
+/// Very long text is cut, and says so. The person sees it before they allow it.
+priv fn short(text: str) -> str {
+    if text.len() <= 400 { return text.clone() }
+    "${text[0..std.text.floor_char_boundary(text, 400)]}… (${text.len() - 400} more letters)"
+}
+
+/// Should something on the screen look different after this step?
+pub fn Action.should_show(a: Action) -> bool {
+    match a.do {
+        "click" | "type" | "menu" | "open" | "drag" => true
+        // Copying shows nothing, but Return always does something.
+        "press" => plain_keys(a.keys ?? "") == "return"
+        _ => false
+    }
+}
+
+/// A short sentence about the step, for the history and for the approval card.
+pub fn Action.describe(a: Action, target: Option<Item>) -> str {
+    let place = if target is .Some(t) {
+        if t.name.is_empty() { "the ${t.role}" } else { "the ${t.role} “${t.name}”" }
+    } else if a.what is .Some(what) { "“$what”" }
+    else if a.x is .Some(x) { "the spot at ${x.to_i64()}, ${(a.y ?? 0.0).to_i64()}" }
+    else if a.ref is .Some(_) { "an item" }
+    else { "" }
+    match a.do {
+        "click" => if (a.button ?? "") == "right" { "right-click $place" } else { "click $place" }
+        "type" => {
+            let text = short(a.text ?? "")
+            if place.is_empty() { "type “$text”" } else { "type “$text” in $place" }
+        }
+        "press" => "press ${a.keys ?? ""}"
+        "scroll" => {
+            let down = a.down ?? 0
+            if down < 0 { "scroll up" } else if down > 0 { "scroll down" } else { "scroll sideways" }
+        }
+        "drag" => "drag $place"
+        "menu" => {
+            let s = "choose the menu "
+            if a.path is .Some(path) {
+                for i in 0..path.len() {
+                    if i > 0 { s.push(" > ") }
+                    s.push(path[i])
+                }
+            }
+            s
+        }
+        "open" => if a.url is .Some(url) { "open ${short(url)}" } else { "open ${a.app ?? ""}" }
+        "wait" => "wait"
+        _ => a.do.clone()
+    }
+}

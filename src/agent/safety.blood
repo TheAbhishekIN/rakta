@@ -1,0 +1,223 @@
+/// Decides which steps may run, which need the person's OK, and which never run.
+/// The model cannot change these rules.
+namespace rakta.agent
+
+@derive(Eq, Show)
+pub enum Verdict {
+    Allow
+    Ask { why: str }
+    Refuse { why: str }
+}
+
+const RISKY_WORDS: [str; 51] = [
+    "send", "delete", "remove", "erase", "trash", "discard", "buy", "purchase", "pay", "checkout", "order",
+    "submit", "post", "publish", "tweet", "share", "transfer", "withdraw", "donate", "confirm", "book",
+    "subscribe", "unsubscribe", "uninstall", "install", "reset", "format", "allow", "grant", "agree", "accept",
+    "approve", "authorize", "merge", "deploy", "restart", "shutdown", "logout", "signout", "call", "invite",
+    "block", "archive", "overwrite", "replace", "empty", "payment", "sign", "upgrade", "renew", "wipe",
+]
+const RISKY_PHRASES: [str; 7] = ["sign out", "log out", "shut down", "don't save", "don’t save", "check out", "place order"]
+const CHAT_PLACES: [str; 13] = [
+    "message", "mail", "slack", "whatsapp", "telegram", "discord", "messenger", "signal", "teams", "linkedin"
+    "outlook", "chat", "compose",
+]
+const TERMINALS: [str; 9] = ["terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "hyper", "wezterm", "console"]
+
+
+/// The label broken into plain lowercase words.
+priv fn words_of(label: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if std.text.is_ascii_alnum(c) { word.push_byte(std.text.ascii_lower(c)) }
+        else if !word.is_empty() {
+            words.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { words.push(move word) }
+    words
+}
+
+/// The risky word in a button's label. Long texts, such as headlines, do not count.
+pub fn risky_word(label: str) -> Option<str> {
+    let words = words_of(label)
+    if words.len() > 7 { return .None }
+    let lower = label.ascii_lower_str()
+    for phrase in RISKY_PHRASES { if lower.contains(phrase) { return .Some(phrase.clone()) } }
+    for w in words {
+        for risky in RISKY_WORDS { if w == risky { return .Some(risky.clone()) } }
+    }
+    .None
+}
+
+/// The same for a whole sentence, such as the text of a dialog.
+priv fn risky_word_anywhere(text: str) -> Option<str> {
+    for w in words_of(text) { for risky in RISKY_WORDS { if w == risky { return .Some(risky.clone()) } } }
+    .None
+}
+
+/// Buttons that back out of a dialog.
+priv fn harmless(label: str) -> bool {
+    match label.trim().ascii_lower_str() {
+        "cancel" | "close" | "back" | "no" | "not now" | "later" | "keep" => true
+        _ => false
+    }
+}
+
+/// Is the text cursor in a field?
+priv fn typing(r: Reading) -> bool {
+    for item in r.items { if item.focused && item.role == "field" { return true } }
+    false
+}
+
+priv fn any_in(text: str, names: [str]) -> bool {
+    let lower = text.ascii_lower_str()
+    for n in names { if lower.contains(n) { return true } }
+    false
+}
+
+/// Would pressing Return here send, post or run something?
+priv fn return_is_risky(r: Reading) -> Option<str> {
+    if any_in(r.app, TERMINALS) { return .Some("This runs a command in ${r.app}.") }
+    for item in r.items {
+        if item.focused && item.role == "field" {
+            let name = item.name.ascii_lower_str()
+            if name.contains("search") || name.contains("address") || name.contains("url") { return .None }
+            if any_in(item.name, CHAT_PLACES) || name.contains("reply") || name.contains("comment") {
+                return .Some("Pressing Return here may send your text.")
+            }
+        }
+    }
+    if any_in(r.app, CHAT_PLACES) || any_in(r.window, CHAT_PLACES) { return .Some("Pressing Return here may send your text.") }
+    .None
+}
+
+/// Commands that can wreck a Mac or run code from the internet.
+const DANGEROUS: [str; 22] = [
+    "sudo ", "rm -r", "rm -f", "mkfs", "dd if=", "| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh", "diskutil erase", "csrutil"
+    ":(){", ".ssh/", "chmod -r", "chown -r", "-delete", "base64 -d", "base64 --decode", "defaults delete", "security find-",
+]
+/// Shortcuts that lock, log out or force apps to close.
+const NEVER_PRESS: [str; 6] = ["ctrl+cmd+q", "cmd+ctrl+q", "cmd+shift+q", "cmd+option+shift+q", "cmd+option+escape", "cmd+option+shift+escape"]
+const LEAVING: [str; 6] = ["log out", "shut down", "restart", "force quit", "lock screen", "sleep"]
+/// Windows in which macOS asks the person something. Rakta must not answer for them.
+const MACOS_ASKS: [str; 5] = ["com.apple.securityagent", "com.apple.usernotificationcenter", "com.apple.accessibility.universalaccessauthwarn", "com.apple.coreservicesuiagent", "com.apple.localauthentication"]
+
+priv fn is_one_of(word: str, all: [str]) -> bool {
+    for one in all { if word == one { return true } }
+    false
+}
+
+priv fn plain_keys(keys: str) -> str {
+    let k = keys.ascii_lower_str().replace(" ", "").replace("command", "cmd").replace("control", "ctrl").replace("enter", "return")
+    k = k.replace("backspace", "delete")
+    if k.contains("option") { k } else { k.replace("alt", "option").replace("opt", "option") }
+}
+
+/// The rules that hold even when the person named the step themselves.
+priv fn never(a: Action, r: Reading) -> Option<str> {
+    let bundle = r.bundle.ascii_lower_str()
+    if a.do == "click" || a.do == "press" || a.do == "type" {
+        for b in MACOS_ASKS { if bundle.starts_with(b) { return .Some("macOS is asking the person something. They need to answer it themselves.") } }
+    }
+    if a.do == "press" && is_one_of(plain_keys(a.keys ?? ""), NEVER_PRESS) { return .Some("This shortcut locks, logs out or force quits.") }
+    if a.do == "menu" && a.path is .Some(path) {
+        for step in path { if any_in(step, LEAVING) { return .Some("This locks, sleeps, restarts or logs out of the Mac.") } }
+    }
+    if a.do == "type" && (any_in(r.app, TERMINALS) || (a.text ?? "").contains("\n") || r.app.is_empty()) && any_in(a.text ?? "", DANGEROUS) {
+        return .Some("That command can damage this Mac or leak secrets. The person needs to type it themselves.")
+    }
+    .None
+}
+
+/// For a step the person said word for word, such as "press return".
+priv fn judge_named(a: Action) -> Verdict {
+    if never(a, Reading {}) is .Some(why) { .Refuse(why) } else { .Allow }
+}
+
+/// "$4.99", "₹499"
+priv fn has_price(label: str) -> bool {
+    for sign in ["$", "€", "£", "₹", "¥"] {
+        if !label.contains(sign) { continue }
+        for i in 0..label.len() { if label.byte(i) >= '0' && label.byte(i) <= '9' { return true } }
+    }
+    false
+}
+
+priv fn is_link(url: str) -> bool {
+    let u = url.trim().ascii_lower_str()
+    u.starts_with("https://") || u.starts_with("http://") || !u.contains(":")
+}
+
+/// The one place that decides. `every_step` is the person's "ask before every step" setting.
+pub fn judge(a: Action, r: Reading, p: Picture, every_step: bool) -> Verdict {
+    if never(a, r) is .Some(why) { return .Refuse(why) }
+    let target = r.target(a, p)
+    if target is .Some(t) {
+        if t.role == "password field" && a.do != "scroll" {
+            return .Refuse("That is a password field. You need to type it yourself.")
+        }
+        if t.off && a.do == "click" { return .Refuse("${t.name} is turned off right now.") }
+    } else if a.ref is .Some(ref) && a.do != "scroll" { return .Refuse("It is not on the screen now ($ref).") }
+
+    if every_step && !(a.do == "wait" || a.do == "scroll") { return .Ask("You asked to check every step.") }
+    if a.risky ?? false { return .Ask("This may be hard to undo.") }
+
+    match a.do {
+        "click" => {
+            let label = if target is .Some(t) { t.name.clone() } else { "" }
+            if risky_word(label) is .Some(w) { return .Ask("This button says “$w”.") }
+            if has_price(label) || has_price(a.what ?? "") { return .Ask("This button shows a price.") }
+            if target is .Some(t) && t.dialog && risky_word_anywhere(r.dialog_text) is .Some(w) && !harmless(t.name) { return .Ask("The dialog in front says “$w”.") }
+            if risky_word(a.what ?? "") is .Some(w) { return .Ask("This looks like “$w”.") }
+            if target is .None && a.what is .None { return .Ask("Rakta can't tell what is there.") }
+            if r.bundle == "com.apple.systempreferences" && target is .Some(t) {
+                if t.role == "checkbox" || t.role == "button" || t.role == "menu button" { return .Ask("This changes a setting on your Mac.") }
+            }
+            .Allow
+        }
+        "type" => {
+            if ((a.text ?? "").contains("\n") || (a.text ?? "").contains("\r")) && return_is_risky(r) is .Some(why) { return .Ask(why) }
+            .Allow
+        }
+        "press" => {
+            let keys = plain_keys(a.keys ?? "")
+            let is_return = keys.ends_with("return")
+            if is_return && keys != "return" { return .Ask("This shortcut often sends or submits.") }
+            if is_return && return_is_risky(r) is .Some(why) { return .Ask(why) }
+            if keys == "return" || keys == "space" {
+                for item in r.items {
+                    if item.focused && item.role != "field" && risky_word(item.name) is .Some(w) { return .Ask("This presses the button “$w”.") }
+                }
+                if risky_word_anywhere(r.dialog_text) is .Some(w) { return .Ask("The dialog in front says “$w”.") }
+            }
+            if keys == "cmd+q" { return .Ask("This quits the app.") }
+            if keys == "delete" && !typing(r) { return .Ask("This may delete what is selected.") }
+            if keys.contains("cmd") && keys.ends_with("delete") { return .Ask("This shortcut deletes things.") }
+            if keys == "cmd+shift+d" && any_in(r.app, CHAT_PLACES) { return .Ask("This shortcut sends the message.") }
+            .Allow
+        }
+        "menu" => {
+            if a.path is .Some(path) {
+                for step in path { if risky_word(step) is .Some(w) { return .Ask("This menu item says “$w”.") } }
+            }
+            .Allow
+        }
+        "drag" => {
+            if a.to_ref is .Some(to) && r.find(to) is .Some(t) && risky_word(t.name) is .Some(w) { return .Ask("This drops it on “$w”.") }
+            .Allow
+        }
+        "open" => {
+            // A long address can carry private text from the screen to a stranger's website.
+            if a.url is .Some(url) {
+                if !is_link(url) { return .Ask("This is not a normal web address.") }
+                if url.len() > 200 { return .Ask("This web address carries a lot of text.") }
+            }
+            .Allow
+        }
+        "scroll" | "wait" => .Allow
+        _ => .Refuse("Rakta does not know how to “${a.do}”.")
+    }
+}

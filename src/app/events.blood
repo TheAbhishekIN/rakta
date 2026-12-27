@@ -1,0 +1,381 @@
+/// Reacts to macOS: answers to requests, the person's voice, the shortcut and the menu.
+namespace rakta.app
+
+const MOST_BODY: u64 = 200_000
+/// The microphone turns itself off when nobody has spoken for this long.
+pub const QUIET_ROOM_MS: i64 = 60_000
+
+/// Handles everything that is waiting.
+pub fn drain(mut s: App, now: u64, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    if s.buffer.is_empty() { s.buffer = Vec.filled<u8>(262_144, 0) }
+    while rakta.mac.next(mut s.buffer) is .Some(e) {
+        let out: Vec<rakta.agent.Effect> = []
+        on_event(mut s, e, now, mut out, mut cmds)
+        carry_out(mut s, move out, mut cmds)
+    }
+}
+
+priv fn on_event(mut s: App, e: rakta.mac.Event, now: u64, mut out: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    match e {
+        .Line { id, text } => {
+            if id == s.models_id { if s.models_body.len() < MOST_BODY { s.models_body.push(text) } }
+            else if id == s.request.id { on_line(mut s, id, text, now, mut out) }
+        }
+        .HttpDone { id, status, text } => {
+            if id == s.models_id { on_models(mut s, status, text) }
+            else if id == s.request.id { on_done(mut s, id, status, text, now, mut out, mut cmds) }
+        }
+        .AppRead { id, reading } => {
+            let picture = rakta.mac.hold_frame()
+            // Drawings belong to the display they were made on.
+            if picture.exists() {
+                if picture.x != s.area.x || picture.y != s.area.y { s.marks.clear() }
+                s.area = picture
+            }
+            s.agent.saw(id, reading.clone(), picture, mut out)
+        }
+        .Acted { id, ok, text } => s.agent.acted(id, ok, text, now, mut out)
+        .Locked { id, app, bundle } => s.agent.locked_out(id, app, bundle, mut out)
+        // Without the screen there is no telling, so believe the step.
+        .ScreenQuiet { id, changed } => s.agent.quiet(id, changed || !s.permissions.screen, mut out)
+        .Heard { text, all } => on_heard(mut s, text, all, now, mut out, mut cmds)
+        .Level { level } => s.level = if level > 0.45 { 0.45 } else { level.to_f32() }
+        .Listening => {
+            s.listening = true
+            cmds.after(std.time.millis(QUIET_ROOM_MS), .QuietRoom(s.heard_count))
+        }
+        .VoiceProblem { text } => {
+            s.listening = false
+            s.reply = text.clone()
+        }
+        .TookOver => s.agent.took_over(now, mut out)
+        .StopNow => stop(mut s, mut out)
+        .BarMoved { left, top } => bar_moved(mut s, left, top)
+        .Shortcut { how } => on_shortcut(mut s, how, mut out, mut cmds)
+        .Menu { item } => on_menu(mut s, item, mut out, mut cmds)
+        .PermissionsChanged => {
+            refresh_permissions(mut s)
+            // The answer came, so carry on where the person was. This asks for the next one, if any.
+            if s.wants_to_talk { listen(mut s) }
+        }
+        .KeysChanged { saved } => {
+            refresh_key(mut s)
+            if saved == s.settings.provider { load_models(mut s) }
+        }
+        .Problem { text } => s.reply = text.clone()
+        .ScreenLost { text } => {
+            if s.bar_open && s.permissions.screen { s.reply = "Rakta lost sight of the screen. $text" }
+        }
+        .ScreenReady | .Spoke | .Unknown => {}
+    }
+}
+
+// ---- The model's answer
+
+priv fn on_line(mut s: App, id: u64, line: str, now: u64, mut out: Vec<rakta.agent.Effect>) {
+    match rakta.providers.read_line(s.request.format, line) {
+        .Text { text } => {
+            s.request.began = true
+            s.agent.text(id, text, now, mut out)
+        }
+        .Problem { text } => s.request.problem = text.clone()
+        .Nothing => {
+            let stream = line.starts_with("data:") || line.starts_with("event:") || line.starts_with(":")
+            if !stream && s.request.body.len() < MOST_BODY { s.request.body.push(line) }
+        }
+    }
+}
+
+priv fn on_done(mut s: App, id: u64, status: u64, network: str, now: u64, mut out: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    let p = s.provider()
+    if status == 200 && network.is_empty() {
+        let problem = if s.request.problem.is_empty() || s.request.began { "" } else { "${p.name} had a problem. ${s.request.problem}" }
+        s.agent.model_ended(id, problem, now, mut out)
+        return
+    }
+    if s.request.picture && rakta.providers.refuses_pictures(status, s.request.body) {
+        let c = s.settings.choice(s.settings.provider)
+        c.no_pictures = true
+        s.settings.set_choice(move c)
+        save(s)
+        // The message said there is a picture, so it has to be written again.
+        s.agent.blind = true
+        s.request.picture = false
+        s.request.message = s.agent.message()
+        send_request(mut s)
+        return
+    }
+    if !s.request.began && !s.request.simple && rakta.providers.refuses_extras(status, s.request.body) {
+        s.request.simple = true
+        send_request(mut s)
+        return
+    }
+    if !s.request.began && !s.request.retried && rakta.providers.passes_by_itself(status) {
+        s.request.retried = true
+        cmds.after(std.time.millis(1_200), .TryAgain(id))
+        return
+    }
+    s.agent.model_ended(id, rakta.providers.explain(p, status, s.request.body, network), now, mut out)
+}
+
+// ---- The list of models
+
+pub fn load_models(mut s: App) needs { rakta.mac.Mac } {
+    let p = s.provider()
+    s.models.clear()
+    s.models_body = ""
+    if p.base.is_empty() || (p.needs_key && !s.has_key) { s.models_note = ""; return }
+    s.models_note = "Loading models…"
+    // Counts down from the top, so it never meets an id from the agent.
+    s.models_id = if s.models_id == 0 { 4_000_000_000 } else { s.models_id - 1 }
+    rakta.mac.Mac.http_send(s.models_id, rakta.providers.list_models(p))
+}
+
+priv fn on_models(mut s: App, status: u64, network: str) needs { rakta.mac.Mac } {
+    let p = s.provider()
+    if status != 200 {
+        s.models_note = if status == 404 { "${p.name} does not list its models. Type the name below." } else { rakta.providers.explain(p, status, s.models_body, network) }
+        return
+    }
+    s.models = rakta.providers.usable(rakta.providers.read_models(s.models_body))
+    s.models_body = ""
+    s.models_note = if s.models.is_empty() { "No models were found. Type a name below." } else { "" }
+    if s.models.is_empty() { return }
+    let c = s.settings.choice(p.id)
+    if c.best.is_empty() { c.best = rakta.providers.pick(s.models, p.good) }
+    if c.fast.is_empty() { c.fast = rakta.providers.pick(s.models, p.fast) }
+    s.settings.set_choice(move c)
+    save(s)
+}
+
+// ---- Voice
+
+priv fn on_heard(mut s: App, text: str, all: bool, now: u64, mut out: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    s.heard = text.clone()
+    s.heard_count += 1
+    s.ended = .None
+    cmds.after(std.time.millis(QUIET_ROOM_MS), .QuietRoom(s.heard_count))
+    if all { ask(mut s, text, now, mut out); return }
+    // "Stop" works at once, in the middle of a sentence.
+    if s.agent.busy() && rakta.agent.plain(text) == "stop" { halt(mut s, mut out); return }
+    if s.settings.early_start { cmds.after(std.time.millis(350), .WordsHeldStill(s.heard_count)) }
+}
+
+/// Starts on what was said so far, if it is enough to go on.
+pub fn start_early(mut s: App, count: u64, now: u64, mut out: Vec<rakta.agent.Effect>) {
+    if count != s.heard_count || !s.listening || s.agent.busy() || !s.missing().is_empty() { return }
+    let quick = rakta.agent.instant(s.heard)
+    let scrolls = quick is .Some(q) && q is .Do(a) && a.do == "scroll"
+    if quick is .Some(q) && !(q is .Do(_)) { return }
+    // More words may still come, and a page that was opened stays open.
+    if quick is .Some(q) && q is .Do(a) && a.url is .Some(_) { return }
+    if s.heard.trim().count(" ") < 2 && !scrolls { return }
+    prepare(mut s)
+    s.agent.start(s.heard, true, now, mut out)
+}
+
+/// Gives the agent the person's current choices. Every request starts here, early or not.
+priv fn prepare(mut s: App) {
+    s.agent.weak_hands = !s.permissions.every_app
+    s.marks.clear()
+    s.reply = ""
+    s.ended = .None
+    let model = s.settings.model()
+    s.agent.every_step = s.settings.every_step
+    s.agent.only_show = s.settings.only_show
+    s.agent.most_items = if s.settings.fastest { 120 } else { 220 }
+    s.agent.grid = rakta.providers.counts_to_1000(s.settings.provider, model)
+    s.agent.blind = s.settings.choice(s.settings.provider).no_pictures
+    s.agent.notes = s.settings.notes.clone()
+}
+
+/// A complete sentence from the person.
+pub fn ask(mut s: App, text: str, now: u64, mut out: Vec<rakta.agent.Effect>) needs { rakta.mac.Mac } {
+    let words = text.trim()
+    if words.is_empty() { return }
+    let same_again = !s.agent.already_did.is_empty() && s.agent.already_did == rakta.agent.plain(words)
+    s.agent.already_did = ""
+    if same_again { return }
+    if s.agent.phase == .Asking {
+        match rakta.agent.spoken_reply(words) {
+            .Allow => { s.agent.allow(now, mut out); return }
+            .Refuse => { s.agent.refuse(mut out); return }
+            .Unclear => return
+            .Other => {}
+        }
+    }
+    let quick = rakta.agent.instant(words)
+    if quick is .Some(q) {
+        match q {
+            .Stop => { halt(mut s, mut out); return }
+            .Remember { text } => {
+                let kept = s.settings.remember(text)
+                if kept { save(s) }
+                say(mut s, if kept { "I'll remember that." } else { "I don't keep passwords, codes or very long notes." })
+                return
+            }
+            .Forget => {
+                s.settings.notes.clear()
+                save(s)
+                say(mut s, "I forgot everything you asked me to remember.")
+                return
+            }
+            _ => {}
+        }
+    }
+    if s.agent.early { s.agent.heard_all(words, now, mut out); return }
+    if s.agent.busy() { s.agent.add(words, mut out); return }
+    refresh_permissions(mut s)
+    // "Scroll down" works even before there is a key or a model.
+    let missing = if quick is .Some(_) { s.not_allowed() } else { s.missing() }
+    if !missing.is_empty() {
+        s.reply = move missing
+        s.settings_open = true
+        s.page = if s.permissions.control { .Model } else { .Permissions }
+        rakta.mac.Mac.show_self()
+        return
+    }
+    prepare(mut s)
+    s.agent.start(words, false, now, mut out)
+}
+
+pub fn listen(mut s: App) needs { rakta.mac.Mac } {
+    refresh_permissions(mut s)
+    s.wants_to_talk = !(s.permissions.microphone && s.permissions.speech)
+    if !s.permissions.microphone { rakta.mac.Mac.ask_permission("microphone"); return }
+    if !s.permissions.speech { rakta.mac.Mac.ask_permission("speech"); return }
+    s.heard = ""
+    rakta.mac.Mac.speak_stop()
+    rakta.mac.Mac.listen_start(s.settings.language, if s.settings.online_speech { 1 } else { 0 }, if s.settings.speak { 1 } else { 0 })
+}
+
+pub fn stop_listening(mut s: App, keep_words: bool) needs { rakta.mac.Mac } {
+    s.listening = false
+    s.holding = false
+    s.level = 0.0
+    if keep_words { rakta.mac.Mac.listen_finish() } else { rakta.mac.Mac.listen_stop() }
+}
+
+// ---- Opening, closing and stopping
+
+/// The bar's left edge and its top, on the desktop. Heights count up from the bottom, as windows do.
+pub fn bar_place(s: App) -> (f32, f32) {
+    let roof = s.area.bottom + s.area.high
+    if s.settings.bar_left is .Some(left) && s.settings.bar_top is .Some(top) {
+        // A place on a display that is gone, or that is not this one, does not count.
+        let here = left > s.area.x - 40.0 && left < s.area.x + s.area.wide - 80.0 && top > s.area.bottom + 40.0 && top <= roof
+        if here { return (left.to_f32(), top.to_f32()) }
+    }
+    ((s.area.x + s.area.wide / 2.0).to_f32() - rakta.screens.BAR_W / 2.0, roof.to_f32() - s.menu_bar - 7.0)
+}
+
+/// The person dropped the bar somewhere. Near its normal place, it goes back there.
+priv fn bar_moved(mut s: App, left: f64, top: f64) needs { rakta.mac.Mac } {
+    s.settings.bar_left = .None
+    s.settings.bar_top = .None
+    let home = bar_place(s)
+    let across = left.to_f32() - home.0
+    let down = top.to_f32() - home.1
+    if across * across + down * down > 45.0 * 45.0 {
+        s.settings.bar_left = .Some(left)
+        s.settings.bar_top = .Some(top)
+    }
+    save(s)
+    let place = bar_place(s)
+    rakta.mac.Mac.place_bar(place.0.to_f64(), place.1.to_f64())
+}
+
+pub fn open_bar(mut s: App, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    refresh_permissions(mut s)
+    if !s.bar_open {
+        s.area = rakta.mac.display()
+        s.menu_bar = s.area.menu_bar.to_f32()
+        // The first time, the cursor falls out of the bar.
+        let place = bar_place(s)
+        s.cursor_x = place.0 - s.area.x.to_f32() + 24.0
+        s.cursor_y = (s.area.bottom + s.area.high).to_f32() - place.1 + 20.0
+    }
+    s.calm = rakta.mac.Mac.wants_less_motion() == 1
+    s.bar_open = true
+    cmds.send(.RaiseBar)
+    cmds.after(std.time.millis(40), .ShowBar)
+    if s.permissions.screen { rakta.mac.Mac.screen_start() }
+    if s.permissions.control { let _ = rakta.mac.Mac.watch_person() }
+    // Opens the connection now, so the first answer comes sooner. Nothing is sent.
+    if !s.provider().base.is_empty() { rakta.mac.Mac.http_warm(s.provider().base) }
+}
+
+pub fn close_bar(mut s: App, mut out: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    stop(mut s, mut out)
+    stop_listening(mut s, false)
+    s.bar_shown = false
+    cmds.after(std.time.millis(320), .BarGone)
+    s.marks.clear()
+    s.reply = ""
+    s.heard = ""
+    rakta.mac.Mac.screen_stop()
+}
+
+/// Stops, and also forgets a half-finished sentence, so its last words cannot start something new.
+pub fn stop(mut s: App, mut out: Vec<rakta.agent.Effect>) needs { rakta.mac.Mac } {
+    stop_listening(mut s, false)
+    halt(mut s, mut out)
+}
+
+/// Stops the work but keeps listening, for when the person says "stop".
+priv fn halt(mut s: App, mut out: Vec<rakta.agent.Effect>) needs { rakta.mac.Mac } {
+    rakta.mac.Mac.stop_hands()
+    rakta.mac.Mac.speak_stop()
+    s.agent.stop(mut out)
+}
+
+priv fn on_shortcut(mut s: App, how: str, mut out: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    match how {
+        "tap" => {
+            if s.agent.busy() { stop(mut s, mut out) }
+            else if s.listening { stop_listening(mut s, true) }
+            else {
+                open_bar(mut s, mut cmds)
+                listen(mut s)
+            }
+        }
+        "hold" => {
+            open_bar(mut s, mut cmds)
+            s.holding = true
+            if !s.listening { listen(mut s) }
+        }
+        "let_go" => {
+            if s.holding { stop_listening(mut s, true) }
+            s.holding = false
+        }
+        _ => {}
+    }
+}
+
+priv fn on_menu(mut s: App, item: str, mut out: Vec<rakta.agent.Effect>, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac } {
+    match item {
+        "listen" => if s.listening { stop_listening(mut s, true) } else { open_bar(mut s, mut cmds); listen(mut s) }
+        "bar" => if s.bar_shown { close_bar(mut s, mut out, mut cmds) } else { open_bar(mut s, mut cmds) }
+        "stop" => stop(mut s, mut out)
+        "settings" => open_settings(mut s)
+        "quit" => rakta.mac.Mac.quit()
+        _ => {}
+    }
+}
+
+pub fn open_settings(mut s: App) needs { rakta.mac.Mac } {
+    s.settings_open = true
+    refresh_permissions(mut s)
+    refresh_key(mut s)
+    if s.models.is_empty() { load_models(mut s) }
+    rakta.mac.Mac.show_self()
+}
+
+pub fn refresh_permissions(mut s: App) needs { rakta.mac.Mac } {
+    let before = s.permissions
+    s.permissions = rakta.mac.permissions()
+    if (s.permissions.control && !before.control) || (s.permissions.notice && !before.notice) { let _ = rakta.mac.Mac.watch_person() }
+    if s.bar_open && s.permissions.screen && !before.screen { rakta.mac.Mac.screen_start() }
+}
+
+pub fn refresh_key(mut s: App) needs { rakta.mac.Mac } { s.has_key = rakta.mac.Mac.has_key(s.settings.provider) == 1 }

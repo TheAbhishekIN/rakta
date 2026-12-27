@@ -1,0 +1,86 @@
+/// Reads what providers send back.
+namespace rakta.providers
+
+@derive(Eq, Show)
+pub enum Piece {
+    Text { text: str }
+    Problem { text: str }
+    Nothing
+}
+
+/// One line of a streamed answer.
+pub fn read_line(format: Format, line: str) -> Piece {
+    if !line.starts_with("data:") { return .Nothing }
+    let data = (line.strip_prefix("data:") ?? "").trim()
+    if data.is_empty() || data == "[DONE]" { return .Nothing }
+    try { read_data(format, data)? } catch { std.json.Bad { .. } => .Nothing }
+}
+
+priv fn read_data(format: Format, data: str) -> Piece fails { std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    if c.opt_field("error")? is .Some(e) { return .Problem(e.str_or("message", "The provider reported a problem.")?) }
+    match format {
+        .OpenAI => {
+            let .Some(choices) = c.opt_field("choices")? else { return .Nothing }
+            let .Some(first) = choices.next_elem()? else { return .Nothing }
+            let .Some(delta) = first.opt_field("delta")? else { return .Nothing }
+            if delta.opt_str("content")? is .Some(t) { return .Text(t.clone()) }
+        }
+        .Anthropic => {
+            if c.str_or("type", "")? != "content_block_delta" { return .Nothing }
+            let .Some(delta) = c.opt_field("delta")? else { return .Nothing }
+            if delta.opt_str("text")? is .Some(t) { return .Text(t.clone()) }
+        }
+    }
+    .Nothing
+}
+
+/// The names in an answer to `list_models`.
+pub fn read_models(body: str) -> Vec<str> {
+    try { model_names(body)? } catch { std.json.Bad { .. } => [] }
+}
+
+priv fn model_names(body: str) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let list = std.json.Cursor.new(body).field("data")?
+    while list.next_elem()? is .Some(m) { names.push(m.str_or("id", "")?) }
+    names
+}
+
+priv fn said(body: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    // Gemini wraps its errors in a list.
+    if body.trim().starts_with("[") { c = c.index(0)? }
+    c.field("error")?.field("message")?.as_str()?
+}
+
+/// Does this refusal mean the model cannot see pictures?
+pub fn refuses_pictures(status: u64, body: str) -> bool {
+    if !(status == 400 || status == 404 || status == 415 || status == 422) { return false }
+    let lower = body.ascii_lower_str()
+    lower.contains("image") || lower.contains("vision") || lower.contains("multimodal")
+}
+
+/// Does this refusal come from the words that ask for less thinking?
+pub fn refuses_extras(status: u64, body: str) -> bool {
+    if !(status == 400 || status == 422) { return false }
+    let lower = body.ascii_lower_str()
+    lower.contains("reasoning") || lower.contains("thinking") || lower.contains("effort") || lower.contains("unknown") || lower.contains("unrecognized")
+}
+
+/// Worth one more try?
+pub fn passes_by_itself(status: u64) -> bool { status == 0 || status == 429 || status >= 500 }
+
+/// What to tell the person when a request fails.
+pub fn explain(p: Provider, status: u64, body: str, network: str) -> str {
+    let details = try { said(body)? } catch { std.json.Bad { .. } => "" }
+    let tail = if details.is_empty() { "" } else { " It said: $details" }
+    match status {
+        0 => if network.is_empty() { "Rakta could not reach ${p.name}." } else { "Rakta could not reach ${p.name}. $network" }
+        401 | 403 => "${p.name} did not accept your key. Check it in Settings.$tail"
+        402 => "Your ${p.name} account is out of credit.$tail"
+        404 => "${p.name} does not have this model or address. Choose another model in Settings.$tail"
+        429 => "${p.name} says you reached a limit. Try again soon, or check your credit.$tail"
+        _ => "${p.name} had a problem (error $status).$tail"
+    }
+}

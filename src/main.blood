@@ -1,0 +1,20 @@
+/// Rakta starts here: open the windows the state asks for, and pass every message to `update`.
+namespace rakta
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, rakta.mac.Mac, std.sys.Clock.Live } {
+        let r = ui.app.Runner.open<rakta.app.Win, rakta.app.Msg>()
+        defer r.close()
+        // Rakta lives in the menu bar, so closing its windows does not quit it.
+        r.set_quit_policy(.Explicit)
+        let s = rakta.app.begin()
+        let fd = rakta.mac.Mac.wake_fd()
+        while r.next(
+            mut s,
+            { s, mut sh => rakta.app.shell(s, fd, mut sh) },
+            { w, s, mut v => rakta.app.draw(w, s, mut v) },
+            { mut s, move m, mut c => rakta.app.update(mut s, move m, mut c) }
+        ) {}
+    }
+    0
+}

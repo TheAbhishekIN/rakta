@@ -1,0 +1,169 @@
+/// The small floating bar, just below the menu bar until the person drags it somewhere else.
+/// Rakta is used by voice only, so it has no text field and never takes the keyboard.
+/// It grows downward only to show a reply or to ask for an OK.
+namespace rakta.screens
+
+pub const BAR_W: f32 = 290.0
+/// It opens from a single drop.
+const BUD_W: f32 = 44.0
+const ROW: f32 = 42.0
+const LINE: f32 = 17.0
+const LETTERS: u64 = 40
+const MOST_LINES: u64 = 10
+
+/// Letters, not bytes: one letter of Hindi takes three bytes.
+priv fn letters(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) < 128 || text.byte(i) >= 192 { n += 1 } }
+    n
+}
+
+priv fn lines_of(text: str) -> u64 {
+    let lines: u64 = 0
+    for part in text.split("\n") {
+        // Words move to the next line whole, so count the way they will wrap.
+        lines += 1
+        let used: u64 = 0
+        for word in part.split(" ") {
+            let long = letters(word)
+            if used > 0 && used + 1 + long > LETTERS {
+                lines += 1
+                used = 0
+            }
+            used += if used > 0 { long + 1 } else { long }
+            if used > LETTERS {
+                lines += used / LETTERS
+                used = used % LETTERS
+            }
+        }
+    }
+    if lines > MOST_LINES { MOST_LINES } else { lines }
+}
+
+priv fn reply_height(text: str) -> f32 { if text.is_empty() { 0.0 } else { lines_of(text).to_f32() * LINE + 16.0 } }
+
+priv fn question(a: rakta.agent.Approval) -> str { "Allow Rakta to ${a.what}?" }
+priv fn question_height(a: rakta.agent.Approval) -> f32 { (lines_of(question(a)) + lines_of(a.why)).to_f32() * 18.5 + 8.0 }
+const ANSWERS: f32 = 66.0
+
+/// The bar is only as tall as what it shows.
+pub fn bar_height(s: rakta.app.App) -> f32 {
+    if s.agent.approval is .Some(a) { return ROW + question_height(a) + ANSWERS }
+    ROW + reply_height(s.reply)
+}
+
+pub fn feeling(s: rakta.app.App) -> Feeling {
+    if s.agent.phase == .Asking || s.agent.phase == .Waiting { return .Wait }
+    if s.agent.busy() && !s.agent.early { return .Work }
+    if s.listening && s.level > 0.05 { return .Listen }
+    match s.ended {
+        .Some(.Done) => .Done
+        .Some(.Failed) => .Failed
+        _ => if s.agent.busy() { .Work } else if s.listening { .Listen } else { .Rest }
+    }
+}
+
+/// The window changes size at once. What is drawn in it moves smoothly.
+pub fn bar(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    // A question always has Rakta's own colors, so no chosen color can hide it.
+    let asking = s.agent.approval is .Some(_)
+    let back = if asking { panel() } else { color(s.settings.back_color) ?? panel() }
+    let ink = if asking { white(1.0) } else { color(s.settings.text_color) ?? white(1.0) }
+    let open = v.spring("open", if s.bar_shown { 1.0 } else { 0.0 }, motion.MORPH)
+    let high = v.spring("high", if s.bar_shown { bar_height(s) } else { 0.0 }, motion.MORPH)
+    let frame = v.style(ui.Style {
+        bg: .Some(back)
+        radius: if high < 42.0 { high / 2.0 } else { 21.0 }
+        border: .Some(ink.with_alpha(0.1))
+        border_w: 1.0
+        pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+        clip_children: true
+    })
+    v.row("top", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+        v.col("bar", ui.Box { style: frame, w: .Fixed { pt: BUD_W + (BAR_W - BUD_W) * open }, h: .Fixed { pt: high } }) { mut v =>
+            row(s, ink, mut v)
+            if s.agent.approval is .Some(a) { approval(a, ink, mut v) }
+            else if !s.reply.is_empty() {
+                let text = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 12.0 }, fade_enter: true, enter_dy: 6.0 })
+                v.scroll("reply", ui.Box { h: .Fill, style: text }) { mut v => v.text("text", s.reply, v.style(words(13.0, ink.with_alpha(0.92)))) }
+            }
+        }
+    }
+}
+
+/// Without its first word.
+priv fn after_first_word(text: str) -> str {
+    for i in 0..text.len() { if text.byte(i) == ' ' { return text[i + 1..text.len()].clone() } }
+    ""
+}
+
+/// Fits a long sentence on one line. While the person talks, the newest words matter most.
+priv fn one_line(text: str, font: ui.Font, room: f32, mut v: ui.View<rakta.app.Msg>) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let rest = after_first_word(text)
+    while v.measure_text("… $rest", font) > room && rest.contains(" ") { rest = after_first_word(rest) }
+    "… $rest"
+}
+
+test "any words fit in the bar" {
+    for t in ["", " ", "“Play”", "संगीत खोलो संगीत खोलो", "🎵 🎵", "a ", " a", "\n", "…", "音楽を開く音楽を開く音楽を開く音楽を開く音楽を開く音楽を開く音楽を開く音楽を開く音楽を開く"] {
+        assert lines_of(t) >= 1
+        let rest = t.clone()
+        while rest.contains(" ") { rest = after_first_word(rest) }
+    }
+}
+
+test "counting letters and dropping words" {
+    assert after_first_word("open my notes") == "my notes"
+    assert after_first_word("notes") == ""
+    assert letters("नमस्ते") == 6
+    assert lines_of("Sent.") == 1
+    assert lines_of("On this Mac (Ollama) did not accept your key. Check it in Settings. It said: bad key") == 3
+    assert lines_of("one\ntwo") == 2
+}
+
+/// What Rakta hears while the person talks, and what it does while it works.
+priv fn line_text(s: rakta.app.App) -> str {
+    if s.agent.phase == .Asking { return if s.listening { "Say “allow” or “no”" } else { "Needs your OK" } }
+    if s.agent.busy() && !s.agent.early { return s.status() }
+    if !s.heard.is_empty() && s.listening { return s.heard.clone() }
+    if s.agent.busy() { return s.status() }
+    match s.ended {
+        .Some(.Done) => return "Done"
+        .Some(.Failed) => return "That didn't work"
+        .Some(.Stopped) => return "Stopped"
+        .None => {}
+    }
+    if s.listening { "I'm listening" } else { "Tap the mic to talk" }
+}
+
+priv fn row(s: rakta.app.App, ink: ui.Color, mut v: ui.View<rakta.app.Msg>) {
+    v.row("row", ui.Box { gap: 6.0, align: .Center, h: .Fixed { pt: ROW } }) { mut v =>
+        living_drop("drop", 30.0, feeling(s), s.level, mut v)
+        let quiet = !s.listening && !s.agent.busy()
+        let font = ui.Font { size_pt: 13.5, face: ui.FACE_MEDIUM, line_height: 19.0 }
+        let line = one_line(line_text(s), font, BAR_W - 120.0, mut v)
+        v.text_box("line", line, .Fill, .Hug, v.style(ui.Style { color: .Some(ink.with_alpha(if quiet { 0.6 } else { 0.95 })), font }))
+        if s.listening { round_button("mic", "mic.fill", red(), white(1.0), .ToggleMic, mut v) }
+        else { small_icon("mic", "mic", ink.with_alpha(0.8), .ToggleMic, mut v) }
+        // Stop while it works, else close.
+        if s.agent.busy() { round_button("stop", "stop.fill", ink, color(s.settings.back_color) ?? panel(), .Stop, mut v) }
+        else { small_icon("close", "xmark", ink.with_alpha(0.45), .CloseBar, mut v) }
+    }
+}
+
+/// Nothing risky happens until the person says or presses Allow here.
+priv fn approval(a: rakta.agent.Approval, ink: ui.Color, mut v: ui.View<rakta.app.Msg>) {
+    let fade = v.style(ui.Style { fade_enter: true, enter_dy: 8.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 6.0, bottom: 12.0 } })
+    v.col("approval", ui.Box { style: fade, h: .Fill, gap: 3.0 }) { mut v =>
+        // Long text scrolls. The buttons always stay in view.
+        v.scroll("question", ui.Box { h: .Fixed { pt: question_height(a) }, gap: 3.0 }) { mut v =>
+            v.text("what", question(a), v.style(bold(13.5, ink)))
+            v.text("why", a.why, v.style(words(12.0, ink.with_alpha(0.65))))
+        }
+        v.row("answers", ui.Box { gap: 8.0, justify: .End, h: .Fill, align: .End }) { mut v =>
+            pill("no", "Don't allow", false, .Refuse, mut v)
+            pill("yes", "Allow once", true, .Allow, mut v)
+        }
+    }
+}

@@ -1,0 +1,81 @@
+/// Builds requests. The key and the picture are filled in later by mac/network.m, so they
+/// never appear here: `key_from` names the Keychain entry and PICTURE marks the place.
+namespace rakta.providers
+
+const PICTURE: str = "RAKTA_SCREEN_PICTURE"
+
+priv fn text(s: str) -> str { std.json.encode(s) }
+
+priv fn wrap(p: Provider, path: str, method: str, body: str) -> str {
+    let out = "{\"url\":${text("${p.base}$path")},\"method\":\"$method\""
+    if p.needs_key {
+        out.push(",\"key_from\":${text(p.id)}")
+        out.push(match p.format {
+            .OpenAI => ",\"key_header\":\"Authorization\",\"key_prefix\":\"Bearer \""
+            .Anthropic => ",\"key_header\":\"x-api-key\""
+        })
+    }
+    out.push(",\"headers\":{\"Content-Type\":\"application/json\"")
+    if p.format == .Anthropic { out.push(",\"anthropic-version\":\"2023-06-01\"") }
+    out.push("},\"body\":${text(body)}}")
+    out
+}
+
+/// How long the model may think before it answers. Every second here is a second of waiting.
+@derive(Copy, Eq, Show)
+pub enum Thinking {
+    /// As little as the model allows.
+    Least
+    /// A little. For when a step went wrong.
+    Little
+    /// The provider decides. Used when a model refuses the other two.
+    Usual
+}
+
+/// Most models think for a while unless they are told not to, and each company has its own
+/// words for that. If a model does not know them, the request is sent again without them.
+priv fn less_thinking(p: Provider, model: str, thinking: Thinking) -> str {
+    if thinking == .Usual { return "" }
+    let least = thinking == .Least
+    let m = model.ascii_lower_str()
+    match p.id {
+        "openai" => {
+            // Only the small GPT-6 models can answer without thinking at all.
+            let can_skip = m.contains("gpt-6") && (m.contains("luna") || m.contains("terra"))
+            if least && can_skip { ",\"reasoning_effort\":\"none\"" } else { ",\"reasoning_effort\":\"low\"" }
+        }
+        "anthropic" => if least && m.contains("haiku") { ",\"thinking\":{\"type\":\"disabled\"}" } else { ",\"output_config\":{\"effort\":\"low\"}" }
+        "gemini" => {
+            if least && m.contains("gemini-2.5-flash") { return ",\"reasoning_effort\":\"none\"" }
+            let can_be_minimal = m.contains("gemini-3") && m.contains("flash") && !m.contains("3.8")
+            if least && can_be_minimal { ",\"reasoning_effort\":\"minimal\"" } else { ",\"reasoning_effort\":\"low\"" }
+        }
+        "kimi" => if m.contains("kimi-k3") { ",\"reasoning_effort\":\"low\"" } else { "" }
+        "deepseek" => if least { ",\"thinking\":{\"type\":\"disabled\"}" } else { "" }
+        "openrouter" => if least { ",\"reasoning\":{\"enabled\":false}" } else { ",\"reasoning\":{\"effort\":\"low\"}" }
+        "ollama" => if least { ",\"reasoning_effort\":\"none\"" } else { "" }
+        _ => ""
+    }
+}
+
+/// Asks the model for its next steps, as a stream.
+pub fn ask(p: Provider, model: str, rules: str, message: str, picture: bool, thinking: Thinking) -> str {
+    let extras = less_thinking(p, model, thinking)
+    match p.format {
+        .OpenAI => {
+            let content = "["
+            if picture { content.push("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$PICTURE\"}},") }
+            content.push("{\"type\":\"text\",\"text\":${text(message)}}]")
+            wrap(p, "/chat/completions", "POST", "{\"model\":${text(model)},\"stream\":true$extras,\"messages\":[{\"role\":\"system\",\"content\":${text(rules)}},{\"role\":\"user\",\"content\":$content}]}")
+        }
+        .Anthropic => {
+            let content = "["
+            if picture { content.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"$PICTURE\"}},") }
+            content.push("{\"type\":\"text\",\"text\":${text(message)}}]")
+            wrap(p, "/messages", "POST", "{\"model\":${text(model)},\"stream\":true$extras,\"max_tokens\":8000,\"system\":[{\"type\":\"text\",\"text\":${text(rules)},\"cache_control\":{\"type\":\"ephemeral\"}}],\"messages\":[{\"role\":\"user\",\"content\":$content}]}")
+        }
+    }
+}
+
+/// Asks which models this key can use. It also proves that the key works.
+pub fn list_models(p: Provider) -> str { wrap(p, "/models", "GET", "") }

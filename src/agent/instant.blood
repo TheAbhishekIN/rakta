@@ -1,0 +1,223 @@
+/// Requests simple enough to do right away, without asking a model.
+namespace rakta.agent
+
+@derive(Eq, Show)
+pub enum Instant {
+    Stop
+    Do { action: Action }
+    /// The same thing once more.
+    Again
+    Remember { text: str }
+    Forget
+}
+
+/// Lowercase words with single spaces and no punctuation, except dots inside words.
+/// Built from bytes, because one letter of Hindi is three of them, and a str takes only whole letters.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    let n = text.len()
+    for i in 0..n {
+        let c = text.byte(i)
+        let dot = c == '.' && i + 1 < n && std.text.is_ascii_alnum(text.byte(i + 1))
+        if std.text.is_ascii_alnum(c) || dot || c >= 128 {
+            if gap && out.len() > 0 { out.push_byte(' ') }
+            gap = false
+            out.push_byte(std.text.ascii_lower(c))
+        } else if c != '\'' { gap = true }
+    }
+    out.to_str() ?? ""
+}
+
+const POLITE: [str; 7] = ["hey rakta ", "ok rakta ", "okay rakta ", "rakta ", "please ", "can you ", "could you "]
+
+priv fn without_politeness(said: str) -> str {
+    let s = said.clone()
+    for start in POLITE { if s.starts_with(start) { s = s.strip_prefix(start) ?? "" } }
+    if s.ends_with(" please") { s = s.strip_suffix(" please") ?? "" }
+    s
+}
+
+/// What the person really said after a command word, with its capitals: "Type Hello Sam." gives "Hello Sam".
+priv fn rest_of(text: str, command: str) -> str {
+    let t = text.trim()
+    let lower = t.ascii_lower_str()
+    // "Remember, that…" does not have the command word for word.
+    if !lower.contains(command) { return t.clone() }
+    let at = lower.find(command) ?? 0
+    let rest = t[at + command.len()..t.len()].trim()
+    let end = rest.len()
+    // Speech adds a full stop that the person did not say.
+    if end > 1 && rest.byte(end - 1) == '.' { rest[0..end - 1].clone() } else { rest.clone() }
+}
+
+priv fn press(keys: str) -> Option<Instant> { .Some(.Do(Action { do: "press", keys: .Some(keys.clone()) })) }
+
+/// "scroll down a bit", "scroll up 5"
+priv fn scrolling(said: str) -> Option<Instant> {
+    let up = said.starts_with("scroll up")
+    if !up && !said.starts_with("scroll down") { return .None }
+    let how = (said.strip_prefix(if up { "scroll up" } else { "scroll down" }) ?? "").trim()
+    let lines: i64 = match how {
+        "" => 12
+        "a bit" | "a little" | "a little bit" | "slightly" => 5
+        "a lot" | "more" | "far" => 36
+        "one page" | "a page" => 24
+        _ => how.parse_i64() ?? 0
+    }
+    if lines <= 0 || lines > 200 { return .None }
+    .Some(.Do(Action { do: "scroll", down: .Some(if up { -lines } else { lines }) }))
+}
+
+/// The spoken name of a key: "command shift t" gives "cmd+shift+t".
+priv fn spoken_keys(said: str) -> Option<str> {
+    let keys = ""
+    let last = false
+    for word in said.split(" ") {
+        if word == "key" || word == "and" || word == "plus" || word == "arrow" { continue }
+        if last { return .None }
+        let name = match word {
+            "command" | "cmd" => "cmd"
+            "control" | "ctrl" => "ctrl"
+            "option" | "alt" => "option"
+            "shift" => "shift"
+            "enter" | "return" => "return"
+            "escape" | "esc" => "escape"
+            "space" | "spacebar" => "space"
+            "tab" | "delete" | "up" | "down" | "left" | "right" | "home" | "end" => word.clone()
+            _ => if word.len() == 1 { word.clone() } else { return .None }
+        }
+        last = !(name == "cmd" || name == "ctrl" || name == "option" || name == "shift")
+        if !keys.is_empty() { keys.push("+") }
+        keys.push(name)
+    }
+    if last { .Some(keys) } else { .None }
+}
+
+const ENDINGS: [str; 26] = [
+    "com", "org", "net", "io", "dev", "app", "ai", "co", "in", "uk", "de", "fr", "edu", "gov", "me", "tv", "info", "xyz"
+    "gg", "us", "ca", "au", "jp", "es", "it", "eu",
+]
+
+priv fn is_address(name: str) -> bool {
+    if name.contains(" ") { return false }
+    for e in ENDINGS { if name.ends_with(".$e") { return true } }
+    false
+}
+
+priv fn opening(said: str) -> Option<Instant> {
+    for start in ["open ", "launch ", "switch to ", "go to "] {
+        if !said.starts_with(start) { continue }
+        let name = (said.strip_prefix(start) ?? "").replace(" dot ", ".")
+        // "open the music app" means Music.
+        if name.starts_with("the ") { name = name.strip_prefix("the ") ?? "" }
+        if name.ends_with(" app") { name = name.strip_suffix(" app") ?? "" }
+        // Only a bare name. "open safari and find..." needs the model.
+        let padded = " $name "
+        if name.is_empty() || name.count(" ") > 2 { return .None }
+        for word in [" and ", " my ", " the ", " a ", " in ", " with "] { if padded.contains(word) { return .None } }
+        if is_address(name) { return .Some(.Do(Action { do: "open", url: .Some(name) })) }
+        if start == "go to " { return .None }
+        return .Some(.Do(Action { do: "open", app: .Some(name) }))
+    }
+    .None
+}
+
+/// Sites that take the words of a search in their address.
+priv fn search_page(site: str) -> Option<str> {
+    match site {
+        "youtube" => .Some("https://www.youtube.com/results?search_query=")
+        "google" => .Some("https://www.google.com/search?q=")
+        "wikipedia" => .Some("https://en.wikipedia.org/w/index.php?search=")
+        "github" => .Some("https://github.com/search?q=")
+        _ => .None
+    }
+}
+
+/// "open youtube and search for cats", "search youtube for cats", "search for cats on youtube".
+/// The results page has its own address, so nothing has to be typed or pressed.
+priv fn searching(said: str) -> Option<Instant> {
+    for site in ["youtube", "google", "wikipedia", "github"] {
+        let words = ""
+        for start in ["open $site and search for ", "open $site and search ", "go to $site and search for ", "go to $site and search ", "open $site and find ", "search $site for "] {
+            if said.starts_with(start) { words = said.strip_prefix(start) ?? ""; break }
+        }
+        if words.is_empty() && said.ends_with(" on $site") {
+            let asked = said.strip_suffix(" on $site") ?? ""
+            for start in ["search for ", "search ", "find "] {
+                if asked.starts_with(start) { words = asked.strip_prefix(start) ?? ""; break }
+            }
+        }
+        for small in ["the ", "a ", "some "] { if words.starts_with(small) { words = words.strip_prefix(small) ?? "" } }
+        if words.is_empty() { continue }
+        // "…and play the first one" needs the model.
+        let padded = " $words "
+        for more in [" and ", " then "] { if padded.contains(more) { return .None } }
+        if search_page(site) is .Some(address) {
+            let url = address.clone()
+            std.enc.push_percent(mut url, words, .Component)
+            return .Some(.Do(Action { do: "open", url: .Some(url) }))
+        }
+    }
+    .None
+}
+
+pub fn instant(text: str) -> Option<Instant> {
+    let said = without_politeness(plain(text))
+    match said {
+        "stop" | "cancel" | "never mind" | "nevermind" | "stop it" | "stop that" | "wait stop" => return .Some(.Stop)
+        "again" | "try again" | "try it again" | "do it again" | "do that again" | "once more" | "a little more" | "more" => return .Some(.Again)
+        "clear" | "clear the screen" | "clear drawings" | "clear the drawings" => return .Some(.Do(Action { do: "clear" }))
+        "forget everything" | "forget what you know about me" => return .Some(.Forget)
+        "scroll to the top" | "scroll to top" | "go to the top" => return press("cmd+up")
+        "scroll to the bottom" | "scroll to bottom" | "go to the bottom" => return press("cmd+down")
+        "page down" => return press("pagedown")
+        "page up" => return press("pageup")
+        "next tab" => return press("ctrl+tab")
+        "previous tab" | "last tab" => return press("ctrl+shift+tab")
+        "new tab" | "open a new tab" | "open new tab" => return press("cmd+t")
+        "close tab" | "close this tab" | "close the tab" => return press("cmd+w")
+        "zoom in" => return press("cmd+=")
+        "zoom out" => return press("cmd+-")
+        "play" | "play music" | "play the music" | "play some music" | "play song" | "resume" | "resume music" | "pause" | "pause music" | "pause the music" | "pause the song" | "stop music" | "stop the music" | "stop the song" => return press("playpause")
+        "next song" | "next track" | "skip" | "skip this" | "skip song" | "skip this song" | "play the next song" => return press("nexttrack")
+        "previous song" | "previous track" | "last song" | "play the previous song" => return press("previoustrack")
+        "volume up" | "turn it up" | "louder" | "turn up the volume" | "turn the volume up" => return press("volumeup")
+        "volume down" | "turn it down" | "quieter" | "turn down the volume" | "turn the volume down" => return press("volumedown")
+        "mute" | "unmute" | "mute the sound" => return press("mute")
+        "undo" | "undo that" => return press("cmd+z")
+        "redo" | "redo that" => return press("cmd+shift+z")
+        "select all" | "select everything" => return press("cmd+a")
+        "copy" | "copy that" | "copy this" => return press("cmd+c")
+        "paste" | "paste it" | "paste that" => return press("cmd+v")
+        _ => {}
+    }
+    if said.starts_with("remember that ") { return .Some(.Remember(rest_of(text, "remember that "))) }
+    if said.starts_with("press ") {
+        if spoken_keys(said.strip_prefix("press ") ?? "") is .Some(keys) { return press(keys) }
+        return .None
+    }
+    if said.starts_with("type ") {
+        // "type hello in the search box" needs the model to find the box.
+        if said.contains(" in the ") || said.contains(" into ") || said.contains(" and press ") || said.contains(" then ") { return .None }
+        return .Some(.Do(Action { do: "type", text: .Some(rest_of(text, "type ")) }))
+    }
+    if scrolling(said) is .Some(s) { return .Some(s.clone()) }
+    if searching(said) is .Some(s) { return .Some(s.clone()) }
+    opening(said)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Reply { Allow, Refuse, Unclear, Other }
+
+/// What the person says to "Allow Rakta to…?". Only clear words count, because music or another person
+/// could say "yes".
+pub fn spoken_reply(text: str) -> Reply {
+    match without_politeness(plain(text)) {
+        "allow" | "allow it" | "allow once" | "allow this" | "yes allow" | "yes allow it" | "yes do it" => .Allow
+        "no" | "dont allow" | "do not allow" | "dont" | "no dont" | "stop" | "cancel" | "no stop" | "never mind" => .Refuse
+        // Too easy to say by accident. The question stays.
+        "yes" | "yeah" | "yep" | "ok" | "okay" | "sure" | "hmm" | "wait" => .Unclear
+        _ => .Other
+    }
+}

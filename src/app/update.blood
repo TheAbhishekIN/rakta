@@ -1,0 +1,163 @@
+/// What each button, switch and timer does.
+namespace rakta.app
+
+pub fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { rakta.mac.Mac, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let out: Vec<rakta.agent.Effect> = []
+    match move msg {
+        .MacWake => drain(mut s, now, mut cmds)
+        .Tick => s.agent.tick(now, mut out)
+        .WordsHeldStill { count } => start_early(mut s, count, now, mut out)
+        .TryAgain { id } => if s.request.id == id && s.agent.model_id == id { send_request(mut s) }
+        .RaiseBar => rakta.mac.Mac.raise_bar()
+        .ShowBar => {
+            rakta.mac.Mac.raise_bar()
+            s.bar_shown = true
+        }
+        .BarGone => if !s.bar_shown { s.bar_open = false }
+        .FitBar { count } => if count == s.bar_changes { s.bar_window = s.bar_high }
+        .ShowMarks => {
+            for i in 0..s.marks.len() { s.marks[i].shown = true }
+            if s.ping is .Some(p) { s.ping = .Some(Mark { shape: "ping", id: p.id, shown: true, x: p.x, y: p.y }) }
+        }
+        .FadeMark { id } => {
+            for i in 0..s.marks.len() { if s.marks[i].id == id { s.marks[i].shown = false } }
+            cmds.after(std.time.millis(700), .DropMark(id))
+        }
+        .DropMark { id } => s.marks.retain({ m => m.id != id })
+        .Rested { count } => if count == s.endings { s.ended = .None }
+        .QuietRoom { count } => if s.listening && count == s.heard_count {
+            if s.agent.busy() { cmds.after(std.time.millis(QUIET_ROOM_MS), .QuietRoom(count)) } else { stop_listening(mut s, false) }
+        }
+        .CheckPermissions => refresh_permissions(mut s)
+
+        .Stop => stop(mut s, mut out)
+        .Allow => s.agent.allow(now, mut out)
+        .Refuse => s.agent.refuse(mut out)
+        .ToggleMic => if s.listening { stop_listening(mut s, true) } else { listen(mut s) }
+        .CloseBar => close_bar(mut s, mut out, mut cmds)
+        .ClearDrawings => s.marks.clear()
+
+        .OpenSettings => open_settings(mut s)
+        .CloseSettings => {
+            s.settings_open = false
+            s.open_list = 0
+        }
+        .ShowPage { page } => {
+            s.page = match page { 0 => .Model, 1 => .Behavior, 2 => .Voice, _ => .Permissions }
+            s.open_list = 0
+        }
+        .PickProvider { index } => {
+            let all = rakta.providers.providers()
+            s.settings.provider = all[index].id.clone()
+            s.open_list = 0
+            refresh_key(mut s)
+            load_models(mut s)
+            save(s)
+        }
+        .AddKey => rakta.mac.Mac.ask_for_key(s.settings.provider, s.provider().name)
+        .RemoveKey => rakta.mac.Mac.delete_key(s.settings.provider)
+        .LoadModels => load_models(mut s)
+        .OpenModelList { list } => {
+            s.open_list = list
+            s.find = ""
+        }
+        .FindModel { text } => s.find = move text
+        .PickModel { index } => {
+            if index < s.models.len() {
+                let c = s.settings.choice(s.settings.provider)
+                if s.open_list == 2 { c.fast = s.models[index].clone() } else { c.best = s.models[index].clone() }
+                c.no_pictures = false
+                s.settings.set_choice(move c)
+                s.open_list = 0
+                save(s)
+            }
+        }
+        .CustomBase { text } => {
+            s.settings.custom_base = move text
+            save(s)
+        }
+        .ModelName { text } => {
+            let c = s.settings.choice(s.settings.provider)
+            c.best = move text
+            c.no_pictures = false
+            s.settings.set_choice(move c)
+            save(s)
+        }
+        .Flip { it } => {
+            match it {
+                .Fastest => s.settings.fastest = !s.settings.fastest
+                .EveryStep => s.settings.every_step = !s.settings.every_step
+                .OnlyShow => s.settings.only_show = !s.settings.only_show
+                .OpenAtLogin => s.opens_at_login = rakta.mac.Mac.open_at_login(if s.opens_at_login { 0 } else { 1 }) == 1
+                .EarlyStart => s.settings.early_start = !s.settings.early_start
+                .Speak => s.settings.speak = !s.settings.speak
+                .OnlineSpeech => s.settings.online_speech = !s.settings.online_speech
+            }
+            save(s)
+        }
+        .PickShortcut { index } => {
+            if rakta.mac.Mac.set_shortcut(index) == 1 {
+                s.settings.shortcut = index
+                s.shortcut_note = ""
+                save(s)
+            } else {
+                s.shortcut_note = "Another app already uses that shortcut, so Rakta kept the old one."
+                let _ = rakta.mac.Mac.set_shortcut(s.settings.shortcut)
+            }
+        }
+        .PointerSpeed { value } => {
+            s.settings.pointer_speed = value.to_u64()
+            rakta.mac.Mac.set_pointer_speed(s.settings.pointer_speed)
+            save(s)
+        }
+        .Language { text } => {
+            s.settings.language = move text
+            save(s)
+        }
+        .ResetColors => {
+            let fresh = rakta.store.Settings {}
+            s.settings.text_color = fresh.text_color.clone()
+            s.settings.back_color = fresh.back_color.clone()
+            save(s)
+        }
+        .ForgetNotes => {
+            s.settings.notes.clear()
+            save(s)
+        }
+        .CopyReply => rakta.mac.Mac.copy_text(s.reply)
+        .AskPermission { name } => rakta.mac.Mac.ask_permission(name)
+    }
+    carry_out(mut s, move out, mut cmds)
+    fit_bar(mut s, mut cmds)
+}
+
+/// Makes room before the bar grows, and takes the room back after it moved.
+priv fn fit_bar(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    let high = rakta.screens.bar_height(s)
+    if !s.bar_open || high == s.bar_high { return }
+    s.bar_high = high
+    if high + 14.0 > s.bar_window { s.bar_window = high + 14.0 }
+    s.bar_changes += 1
+    cmds.after(std.time.millis(600), .FitBar(s.bar_changes))
+}
+
+/// Prepares everything before the first window opens.
+pub fn begin() -> App needs { rakta.mac.Mac } {
+    let s = App { settings: rakta.store.Settings.load(rakta.mac.saved_settings()) }
+    if rakta.mac.Mac.log_start() == 1 { s.reply = "Rakta did not close normally last time. If it stopped by itself, the reason is in Library/Logs/Rakta." }
+    rakta.mac.Mac.menubar_start()
+    if rakta.mac.Mac.set_shortcut(s.settings.shortcut) == 0 { s.shortcut_note = "Another app already uses this shortcut. Choose a different one." }
+    s.opens_at_login = rakta.mac.Mac.open_at_login(2) == 1
+    rakta.mac.Mac.set_pointer_speed(s.settings.pointer_speed)
+    refresh_permissions(mut s)
+    refresh_key(mut s)
+    s.area = rakta.mac.display()
+    if !s.settings.welcomed || !s.to_do().is_empty() {
+        s.settings.welcomed = true
+        save(s)
+        s.page = if s.missing().is_empty() || !s.permissions.control { .Permissions } else { .Model }
+        open_settings(mut s)
+    }
+    s
+}

@@ -1,0 +1,83 @@
+/// The colors and text styles shared by all windows.
+namespace rakta.screens
+
+pub const THEME: ui.tokens.Theme = ui.tokens.Theme.Dark
+
+/// Blood red.
+pub fn red() -> ui.Color { ui.Color.srgb(214, 24, 44, 1.0) }
+pub fn white(alpha: f32) -> ui.Color { ui.Color.srgb(255, 255, 255, alpha) }
+/// Dark surfaces with a touch of blood. 0 is a card, 1 a control on it, 2 the same under the pointer, 3 a chosen one.
+pub fn surface(level: u64) -> ui.Color {
+    match level {
+        0 => ui.Color.srgb(31, 21, 24, 1.0)
+        1 => ui.Color.srgb(47, 33, 37, 1.0)
+        2 => ui.Color.srgb(61, 43, 48, 1.0)
+        _ => ui.Color.srgb(78, 54, 60, 1.0)
+    }
+}
+pub fn panel() -> ui.Color { ui.Color.srgb(12, 5, 7, 1.0) }
+
+pub fn words(size: f32, ink: ui.Color) -> ui.Style {
+    ui.Style { color: .Some(ink), font: ui.Font { size_pt: size, line_height: size * 1.4 } }
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let l = std.text.ascii_lower(c)
+    if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None }
+}
+
+/// Reads "#rrggbb" or a common color name.
+pub fn color(text: str) -> Option<ui.Color> {
+    match text.trim().ascii_lower_str() {
+        "red" => return .Some(ui.Color.srgb(255, 69, 58, 1.0))
+        "orange" => return .Some(ui.Color.srgb(255, 159, 10, 1.0))
+        "yellow" => return .Some(ui.Color.srgb(255, 214, 10, 1.0))
+        "green" => return .Some(ui.Color.srgb(48, 209, 88, 1.0))
+        "blue" => return .Some(ui.Color.srgb(10, 132, 255, 1.0))
+        "purple" => return .Some(ui.Color.srgb(191, 90, 242, 1.0))
+        "pink" => return .Some(ui.Color.srgb(255, 55, 95, 1.0))
+        "white" => return .Some(ui.Color.srgb(255, 255, 255, 1.0))
+        "black" => return .Some(ui.Color.srgb(0, 0, 0, 1.0))
+        _ => {}
+    }
+    let t = text.trim()
+    if t.len() != 7 || t.byte(0) != '#' { return .None }
+    let parts: [u8; 3] = [0, 0, 0]
+    for i in 0u64..3 {
+        let high = hex(t.byte(1 + i * 2))?
+        let low = hex(t.byte(2 + i * 2))?
+        parts[i] = high * 16 + low
+    }
+    .Some(ui.Color.srgb(parts[0], parts[1], parts[2], 1.0))
+}
+
+/// How much two colors differ, from 1 (not at all) to 21 (black on white). Text needs at least 4.5.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let x = brightness(a) + 0.05
+    let y = brightness(b) + 0.05
+    if x > y { x / y } else { y / x }
+}
+priv fn brightness(c: ui.Color) -> f32 { c.r * c.r * 0.2126 + c.g * c.g * 0.7152 + c.b * c.b * 0.0722 }
+
+/// Black or white, whichever is easier to read on this color.
+pub fn readable_on(back: ui.Color) -> ui.Color {
+    if back.r * 0.3 + back.g * 0.59 + back.b * 0.11 > 0.36 { ui.Color.srgb(0, 0, 0, 1.0) } else { white(1.0) }
+}
+
+test "words are readable on any note" {
+    assert readable_on(ui.Color.srgb(255, 214, 10, 1.0)).r < 0.5
+    assert readable_on(ui.Color.srgb(12, 5, 7, 1.0)).r > 0.5
+}
+
+test "colors that cannot be read are noticed" {
+    assert contrast(ui.Color.srgb(0, 0, 0, 1.0), white(1.0)) > 20.0
+    assert contrast(ui.Color.srgb(200, 200, 200, 1.0), white(1.0)) < 4.5
+}
+
+test "colors are read" {
+    assert color("#ff0000") is .Some(_)
+    assert color(" Blue ") is .Some(_)
+    assert color("#ff00") is .None
+    assert color("#gg0000") is .None
+}

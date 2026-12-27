@@ -1,0 +1,60 @@
+namespace rakta.providers
+
+test "both answer formats are understood" {
+    assert read_line(.OpenAI, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}") == .Text("hi")
+    assert read_line(.OpenAI, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null}}]}") == .Nothing
+    assert read_line(.OpenAI, "data: {\"choices\":[],\"usage\":{}}") == .Nothing
+    assert read_line(.OpenAI, "data: [DONE]") == .Nothing
+    assert read_line(.OpenAI, ": keep-alive") == .Nothing
+    assert read_line(.Anthropic, "event: ping") == .Nothing
+    assert read_line(.Anthropic, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}") == .Text("hi")
+    assert read_line(.Anthropic, "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hm\"}}") == .Nothing
+    assert read_line(.Anthropic, "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}") == .Problem("Overloaded")
+}
+
+test "requests are valid and never hold a key" {
+    for p in providers() {
+        let r = std.json.Value.parse(ask(p, "m", "be \"good\"", "line\nline", true, .Least))?
+        let body = r.get_view("body") ?? std.json.Value.Null
+        assert (body.as_str() ?? "").contains(PICTURE)
+        let _ = std.json.Value.parse(body.as_str() ?? "")?
+        assert r.get_view("key_from") is .Some(_) == p.needs_key
+    }
+}
+
+priv fn asked(id: str, model: str, how: Thinking) -> str { ask(provider(id, ""), model, "", "", false, how) }
+
+test "models are asked to think less, and to answer without that if they can't" {
+    assert asked("deepseek", "m", .Least).contains("disabled")
+    assert !asked("deepseek", "m", .Usual).contains("disabled")
+    assert asked("openai", "gpt-6-luna", .Least).contains("reasoning_effort\\\":\\\"none")
+    assert asked("openai", "gpt-6-luna", .Little).contains("reasoning_effort\\\":\\\"low")
+    assert asked("openai", "gpt-6-astra", .Least).contains("reasoning_effort\\\":\\\"low")
+    assert !asked("openai", "gpt-6-luna", .Usual).contains("reasoning_effort")
+    assert asked("anthropic", "claude-haiku-5-5", .Least).contains("disabled")
+    assert asked("anthropic", "claude-sonnet-5-6", .Least).contains("output_config")
+    assert asked("gemini", "gemini-3.6-flash", .Least).contains("minimal")
+    assert asked("gemini", "gemini-3.8-flash", .Least).contains("low")
+    assert refuses_extras(400, "Reasoning is mandatory for this model")
+    assert !refuses_extras(401, "reasoning")
+    assert counts_to_1000("openrouter", "google/gemini-4-flash")
+    assert !counts_to_1000("openai", "gpt-6")
+}
+
+test "models are chosen from the provider's list" {
+    let list = usable(["models/gemini-4-flash", "models/gemini-embedding-2", "models/gemini-4-flash-lite", "models/gemini-4-pro"])
+    assert list.len() == 3
+    assert pick(list, ["flash", "pro"]) == "gemini-4-flash"
+    assert pick(list, ["flash-lite"]) == "gemini-4-flash-lite"
+    assert pick([], ["x"]) == ""
+}
+
+test "failures are explained" {
+    let p = provider("openai", "")
+    assert explain(p, 401, "{\"error\":{\"message\":\"bad key\"}}", "").contains("did not accept your key")
+    assert explain(p, 500, "<html>", "").contains("error 500")
+    assert explain(provider("gemini", ""), 400, "[{\"error\":{\"message\":\"no\"}}]", "").contains("It said: no")
+    assert refuses_pictures(400, "this model does not support image input")
+    assert !refuses_pictures(401, "image")
+    assert provider("custom", " https://x.test/v1/ ").base == "https://x.test/v1"
+}

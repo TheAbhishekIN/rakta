@@ -1,0 +1,27 @@
+/// Rakta: talk, and it uses your Mac for you.
+Package {
+    name: "rakta"
+    version: "0.1.0"
+    entry: "rakta.main"
+    toolchain: "0.0.25"
+    src: "src"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["rk_*"]
+        macos: Link {
+            c_sources: [
+                "mac/events.m", "mac/permissions.m", "mac/keychain.m", "mac/network.m", "mac/screen.m"
+                "mac/reader.m", "mac/hands.m", "mac/takeover.m", "mac/voice.m", "mac/speaker.m", "mac/menubar.m", "mac/settings.m", "mac/log.m"
+            ]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wno-deprecated-declarations"]
+            frameworks: [
+                "AppKit", "ApplicationServices", "AVFoundation", "Carbon", "CoreGraphics", "CoreImage"
+                "CoreMedia", "CoreVideo", "Foundation", "ImageIO", "QuartzCore", "ScreenCaptureKit", "Security", "ServiceManagement", "Speech"
+            ]
+        }
+    }
+}

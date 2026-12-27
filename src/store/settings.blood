@@ -1,0 +1,103 @@
+/// The person's choices. Saved as one JSON text by mac/settings.m. API keys are not here;
+/// they live in the Keychain.
+namespace rakta.store
+
+@derive(std.Json, Eq, Show)
+pub struct ModelChoice {
+    provider: str = ""
+    best: str = ""
+    fast: str = ""
+    /// This model refused a picture once, so it now works from the item list only.
+    no_pictures: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    provider: str = "openai"
+    models: Vec<ModelChoice> = []
+    custom_base: str = ""
+    fastest: bool = false
+
+    /// Ask before every step, not only the risky ones.
+    every_step: bool = false
+    /// Only look, talk and draw. Never touch.
+    only_show: bool = false
+    /// Begin while the person is still talking.
+    early_start: bool = true
+    speak: bool = false
+    /// Let Apple's online service recognize speech when this Mac cannot.
+    online_speech: bool = false
+    language: str = ""
+    /// What the person asked Rakta to remember.
+    notes: Vec<str> = []
+
+    shortcut: u64 = 0
+    /// Points per second for Rakta's pointer.
+    pointer_speed: u64 = 4000
+    text_color: str = "#ffffff"
+    /// Where the person dragged the bar: its left edge and its top, on the desktop.
+    bar_left: Option<f64> = .None
+    bar_top: Option<f64> = .None
+    back_color: str = "#0c0507"
+    welcomed: bool = false
+}
+
+pub fn Settings.load(saved: str) -> Settings {
+    if saved.is_empty() { return Settings {} }
+    try { std.json.decode<Settings>(saved)? } catch { std.json.Bad { .. } => Settings {} }
+}
+
+pub fn Settings.choice(s: Settings, provider: str) -> ModelChoice {
+    for m in s.models { if m.provider == provider { return m.clone() } }
+    ModelChoice { provider: provider.clone() }
+}
+
+pub fn Settings.set_choice(mut s: Settings, move c: ModelChoice) {
+    for i in 0..s.models.len() {
+        if s.models[i].provider == c.provider {
+            s.models[i] = move c
+            return
+        }
+    }
+    s.models.push(move c)
+}
+
+const MOST_NOTES: u64 = 12
+const LONGEST_NOTE: u64 = 200
+const SECRETS: [str; 9] = ["password", "passcode", "passphrase", "pin ", "card number", "cvv", "secret", "api key", "token"]
+
+/// Keeps something the person asked to remember. False if it looks like a secret.
+pub fn Settings.remember(mut s: Settings, note: str) -> bool {
+    let lower = "${note.ascii_lower_str()} "
+    for w in SECRETS { if lower.contains(w) { return false } }
+    let line = note.trim()
+    if line.is_empty() || line.len() > LONGEST_NOTE { return false }
+    if s.notes.len() >= MOST_NOTES { let _ = s.notes.remove(0) ?? "" }
+    s.notes.push(line.clone())
+    true
+}
+
+test "notes are kept, but never secrets" {
+    let s = Settings {}
+    assert s.remember("I use Chrome")
+    assert !s.remember("my password is cat")
+    assert !s.remember("my PIN is 1234")
+    for i in 0..20 { let _ = s.remember("fact $i") }
+    assert s.notes.len() == MOST_NOTES
+}
+
+/// The model to use right now.
+pub fn Settings.model(s: Settings) -> str {
+    let c = s.choice(s.provider)
+    if s.fastest && !c.fast.is_empty() { c.fast.clone() } else { c.best.clone() }
+}
+
+test "settings survive saving, and old or broken files still open" {
+    let s = Settings { provider: "kimi", fastest: true }
+    s.set_choice(ModelChoice { provider: "kimi", best: "k", fast: "k-turbo" })
+    let back = Settings.load(std.json.encode(s))
+    assert back == s
+    assert back.model() == "k-turbo"
+    assert Settings.load("{\"provider\":\"gemini\",\"from_the_future\":1}").provider == "gemini"
+    assert Settings.load("not json") == Settings {}
+}

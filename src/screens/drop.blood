@@ -1,0 +1,175 @@
+/// The blood drop, Rakta's mark. It is the cursor on the overlay and the living icon in the bar.
+/// While Rakta works, the drop turns and points like a mouse cursor.
+namespace rakta.screens
+
+const POINTS: u64 = 34
+
+/// Fresh blood in the light, dark blood in the shade.
+priv fn fresh() -> ui.Color { ui.Color.srgb(255, 70, 74, 1.0) }
+priv fn dark() -> ui.Color { ui.Color.srgb(122, 4, 24, 1.0) }
+
+/// How a drop looks at one moment.
+struct Shape {
+    /// The sharp end.
+    tip: ui.canvas.Pt
+    long: f32
+    wide: f32
+    /// Which way the round end points, in radians. 0 is right, a quarter turn is down.
+    lean: f32
+    /// How much the surface moves, and where in its movement it is.
+    wave: f32 = 0.0
+    phase: f32 = 0.0
+    /// The wet shine. Off when there is a sign on the drop.
+    shine: bool = true
+}
+
+/// Where the middle of the shape is, counted from its tip.
+priv fn middle(d: Shape) -> f32 { d.long * 0.64 }
+
+/// Pointing up, as a drop hangs, and pointing up and left, as a cursor does.
+const HANGS: f32 = 1.5708
+const POINTS_LIKE_A_CURSOR: f32 = 0.952
+
+/// A point of the outline. 0 is the tip, and the points go around once.
+priv fn outline_point(d: Shape, i: u64, grow: f32) -> ui.canvas.Pt {
+    let a = (i % POINTS).to_f32() / POINTS.to_f32() * motion.TAU
+    let half = std.f32.sin(a / 2.0)
+    let along = (1.0 - std.f32.cos(a)) / 2.0 * d.long
+    let across = std.f32.sin(a) * half * (0.45 + 0.55 * half) * d.wide * 0.66
+    // The round end moves like liquid. The tip stays where it is.
+    let swell = 1.0 + d.wave * half * (std.f32.sin(a * 2.0 + d.phase * 2.0) + 0.6 * std.f32.sin(a * 3.0 - d.phase * 3.0))
+    let m = middle(d)
+    let x = m + (along - m) * swell * grow
+    let y = across * swell * grow
+    let c = std.f32.cos(d.lean)
+    let s = std.f32.sin(d.lean)
+    at(d.tip.x + x * c - y * s, d.tip.y + x * s + y * c)
+}
+
+priv fn draw_drop(mut c: ui.canvas.Ctx, d: Shape, edge: ui.Color, alpha: f32) {
+    let m = middle(d)
+    let heart = at(d.tip.x + m * std.f32.cos(d.lean), d.tip.y + m * std.f32.sin(d.lean))
+    // First a slightly larger drop, so it stands out on any background.
+    if edge.a > 0.0 {
+        for i in 0..POINTS { c.tri_solid(heart, outline_point(d, i, 1.17), outline_point(d, i + 1, 1.17), edge.scale_alpha(alpha), 0) }
+    }
+    // A plain drop under the shaded one, so nothing shines through between its parts.
+    for i in 0..POINTS { c.tri_solid(heart, outline_point(d, i, 0.97), outline_point(d, i + 1, 0.97), ui.Color.srgb(196, 24, 42, 1.0).scale_alpha(alpha), 0) }
+    for i in 0..POINTS {
+        let a = outline_point(d, i, 1.0)
+        let b = outline_point(d, i + 1, 1.0)
+        c.tri(heart, a, b, fresh().scale_alpha(alpha), shade(heart, a, d.long).scale_alpha(alpha), shade(heart, b, d.long).scale_alpha(alpha), 0)
+    }
+    if !d.shine { return }
+    // Wet shine.
+    let shine = at(heart.x - d.wide * 0.15, heart.y - d.wide * 0.12)
+    c.line(shine, at(shine.x - d.wide * 0.03, shine.y + d.wide * 0.12), ui.canvas.StrokeStyle { width: d.wide * 0.12, ink: white(0.75 * alpha), caps: 1 })
+}
+
+/// Light comes from the upper left.
+priv fn shade(heart: ui.canvas.Pt, p: ui.canvas.Pt, long: f32) -> ui.Color {
+    let t = 0.5 + ((p.x - heart.x) * 0.6 + (p.y - heart.y) * 0.8) / long
+    ui.Color.mix_srgb(ui.Color.srgb(226, 26, 44, 1.0), dark(), if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t })
+}
+
+/// How the living drop feels right now.
+@derive(Copy, Eq, Show)
+pub enum Feeling { Rest, Listen, Work, Wait, Done, Failed }
+
+/// The pulse: a strong beat, a softer one, then a rest. `t` goes from 0 to 1 in each round.
+pub fn beat(t: f32) -> f32 {
+    let half = motion.TAU / 2.0
+    if t < 0.18 { return std.f32.sin(t / 0.18 * half) }
+    if t > 0.27 && t < 0.45 { return 0.55 * std.f32.sin((t - 0.27) / 0.18 * half) }
+    0.0
+}
+
+/// The living drop in the bar. It rests as a drop, moves with the person's voice while it listens,
+/// and turns into a cursor while it works, with a soft pulse. `voice` is how loud the person speaks, from 0 to about 0.45.
+pub fn living_drop(key: str, side: f32, feel: Feeling, voice: f32, mut v: ui.View<rakta.app.Msg>) {
+    let loud = v.spring("$key-voice", if feel == .Listen { voice } else { 0.0 }, motion.SWIFT)
+    let awake = v.spring("$key-awake", if feel == .Listen { 1.0 } else { 0.0 }, motion.REFLOW)
+    let turn = v.spring("$key-turn", if feel == .Work { 1.0 } else { 0.0 }, motion.MORPH)
+    let size = ui.Size { w: side, h: side }
+    match feel {
+        .Listen => v.canvas(key, size) { mut c, t => in_bar(mut c, side, feel, t.cycle_ms(4_000) * motion.TAU, awake, loud, turn, 0.0) }
+        .Work => v.canvas(key, size) { mut c, t => in_bar(mut c, side, feel, 0.0, awake, loud, turn, beat(t.cycle_ms(1_050))) }
+        // Drawn only when it changes, so resting costs nothing.
+        _ => v.canvas_static(key, size) { mut c =>
+            in_bar(mut c, side, feel, 0.0, awake, loud, turn, 0.0)
+            sign(mut c, side, feel)
+        }
+    }
+}
+
+priv fn in_bar(mut c: ui.canvas.Ctx, side: f32, feel: Feeling, phase: f32, awake: f32, loud: f32, turn: f32, pulse: f32) {
+    let breath = 1.0 + 0.05 * awake * std.f32.sin(phase * 2.0) + loud * 0.35 + pulse * 0.17
+    let long = side * 0.7 * breath
+    // It turns around its middle, so it stays in its place.
+    let lean = HANGS + (POINTS_LIKE_A_CURSOR - HANGS) * turn
+    let m = at(side * (0.5 + 0.06 * turn), side * (0.592 - 0.03 * turn))
+    let tip = at(m.x - long * 0.64 * std.f32.cos(lean), m.y - long * 0.64 * std.f32.sin(lean))
+    draw_drop(mut c, Shape { tip, long, wide: long * (0.98 - 0.2 * turn), lean, wave: 0.05 * awake + loud * 0.4, phase, shine: !(feel == .Wait || feel == .Done || feel == .Failed) }, ui.Color.clear(), 1.0)
+}
+
+/// A small mark on the drop, so its meaning never depends on color or movement alone.
+priv fn sign(mut c: ui.canvas.Ctx, side: f32, feel: Feeling) {
+    let st = ui.canvas.StrokeStyle { width: side * 0.075, ink: white(1.0), caps: 1 }
+    let x = side * 0.5
+    let y = side * 0.58
+    let r = side * 0.12
+    match feel {
+        .Done => {
+            c.line(at(x - r, y), at(x - r * 0.2, y + r * 0.8), st)
+            c.line(at(x - r * 0.2, y + r * 0.8), at(x + r * 1.1, y - r * 0.8), st)
+        }
+        .Failed => {
+            c.line(at(x, y - r * 1.2), at(x, y + r * 0.2), st)
+            c.line(at(x, y + r * 1.1), at(x, y + r * 1.15), st)
+        }
+        .Wait => {
+            c.line(at(x - r * 0.6, y - r * 1.2), at(x - r * 0.6, y + r * 0.4), st)
+            c.line(at(x + r * 0.6, y - r * 1.2), at(x + r * 0.6, y + r * 0.4), st)
+        }
+        _ => {}
+    }
+}
+
+/// Small drops left behind on the way. They are gone when the cursor stands still.
+pub fn trail(mut c: ui.canvas.Ctx, x: f32, y: f32, tail_x: f32, tail_y: f32, alpha: f32) {
+    if at(x, y).dist(at(tail_x, tail_y)) < 6.0 { return }
+    for i in 1u64..8 {
+        let t = i.to_f32() / 8.0
+        let p = at(x + 8.0 * (1.0 - t) + (tail_x - x) * t, y + 11.0 * (1.0 - t) + (tail_y - y) * t)
+        c.line(p, at(p.x + 0.1, p.y), ui.canvas.StrokeStyle { width: 10.0 * (1.0 - t) + 1.5, ink: ui.Color.srgb(214, 18, 40, 1.0).with_alpha(0.5 * (1.0 - t) * alpha), caps: 1 })
+    }
+}
+
+/// Rakta's cursor. Its tip is on the exact place, it leans into its flight, and it squeezes when it clicks.
+/// `tail_x` is where its trail is.
+/// `press` goes from 0 to 1 during a click.
+pub fn cursor(mut c: ui.canvas.Ctx, x: f32, y: f32, tail_x: f32, press: f32, alpha: f32) {
+    let far = (x - tail_x) / 260.0
+    let lean = (if far > 1.0 { 1.0 } else if far < -1.0 { -1.0 } else { far }) * 0.38
+    let squeeze = std.f32.sin(press * motion.TAU / 2.0)
+    draw_drop(mut c, Shape { tip: at(x, y), long: 36.0 * (1.0 - 0.24 * squeeze), wide: 26.0 * (1.0 + 0.16 * squeeze), lean: POINTS_LIKE_A_CURSOR + lean }, white(0.95), alpha)
+}
+
+/// A click lands like a drop: a ring that spreads, and a few small drops around it.
+pub fn splash(mut c: ui.canvas.Ctx, x: f32, y: f32, t: f32) {
+    if t <= 0.01 || t >= 0.99 { return }
+    let fade = 1.0 - t
+    c.arc(at(x, y), 5.0 + 24.0 * t, 0.0, motion.TAU, ui.canvas.StrokeStyle { width: 1.0 + 3.0 * fade, ink: fresh().with_alpha(0.8 * fade) })
+    for i in 0u64..6 {
+        let a = i.to_f32() / 6.0 * motion.TAU + 0.4
+        let far = 9.0 + 26.0 * t * (if i % 2 == 0 { 1.0 } else { 0.72 })
+        let p = at(x + std.f32.cos(a) * far, y + std.f32.sin(a) * far)
+        c.line(p, at(p.x + 0.1, p.y), ui.canvas.StrokeStyle { width: 5.0 * fade, ink: ui.Color.srgb(200, 14, 36, 1.0).with_alpha(fade), caps: 1 })
+    }
+}
+
+test "the pulse beats twice, then rests" {
+    assert beat(0.09) > 0.95
+    assert beat(0.36) > 0.5 && beat(0.36) < 0.6
+    assert beat(0.8) == 0.0
+}

@@ -1,0 +1,502 @@
+/// The loop: look, ask the model, act, look again.
+///
+/// This file only decides. It never touches the Mac or the network: each function adds
+/// Effects to `out`, and app/effects.blood carries them out. Answers come back with the id
+/// that was handed out, so an answer to something already cancelled is ignored.
+namespace rakta.agent
+
+const MOST_TURNS: u64 = 40
+const MOST_FAILURES: u64 = 5
+/// Turns in a row that changed nothing on the screen.
+const MOST_STILL: u64 = 3
+/// An OK only counts after the question could be read.
+const READ_FIRST_NS: u64 = 700_000_000
+/// The hand that pressed Allow is still moving. That is not taking over.
+const GRACE_NS: u64 = 800_000_000
+const MOST_HISTORY: u64 = 30
+/// How long the person's mouse must rest before Rakta goes on.
+const PERSON_REST_NS: u64 = 1_200_000_000
+
+const ONLY_SOME_APPS: str = "macOS lets me control only some apps, so my clicks and keys get lost. In the window that opens, turn on “Control your entire Mac and all apps” for Rakta."
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Looking, Thinking, Acting, Settling, Asking, Waiting }
+
+@derive(Eq, Show)
+pub enum Effect {
+    /// Read the app in front and hold a screen picture. Answer with `saw`.
+    Look { id: u64 }
+    /// Ask the model. Answer with `text`, then `model_ended`.
+    AskModel { id: u64, message: str, picture: bool }
+    CancelModel { id: u64 }
+    /// Do one step. Answer with `acted`.
+    Act { id: u64, action: Action }
+    StopHands
+    /// Let macOS ask the person whether Rakta may control this app.
+    AskControl { bundle: str }
+    /// Wait until the screen stops changing. Answer with `quiet`.
+    WaitQuiet { id: u64 }
+    /// Call `tick` after this long.
+    Wake { ms: u64 }
+    Say { text: str }
+    Draw { action: Action }
+    ClearDrawings
+    Restyle { text: str, back: str }
+    Finished { how: End }
+}
+
+@derive(Copy, Eq, Show)
+pub enum End { Done, Stopped, Failed }
+
+/// A step that waits for the person's OK.
+@derive(Eq, Show)
+pub struct Approval { what: str, why: str }
+
+pub struct Agent {
+    phase: Phase = .Idle
+    goal: str = ""
+    history: Vec<str> = []
+    approval: Option<Approval> = .None
+    /// The person is still talking: only harmless steps may run.
+    early: bool = false
+    every_step: bool = false
+    /// Rakta may look, talk and draw, but not touch.
+    only_show: bool = false
+    most_items: u64 = 220
+    /// This model gives places as 0 to 1000 across and down, whatever the size of the picture.
+    grid: bool = false
+    /// macOS lets Rakta control only some apps, so clicks and keys may get lost.
+    weak_hands: bool = false
+    /// This model cannot see pictures.
+    blind: bool = false
+    /// What the person asked Rakta to remember.
+    notes: Vec<str> = []
+
+    reading: Reading = Reading {}
+    picture: Picture = Picture {}
+    splitter: Splitter = Splitter {}
+    queue: Vec<Action> = []
+    current: str = ""
+    model_done: bool = false
+    steps_this_turn: u64 = 0
+    said_something: bool = false
+    wants_look: bool = false
+    approved: bool = false
+    /// Running a request that needed no model.
+    quick: bool = false
+    /// An early start that already did everything. The same words must not run again.
+    already_did: str = ""
+    /// What "again" repeats.
+    last_quick: Option<Action> = .None
+    /// The request that needed a permission first. "try again" starts it from the beginning.
+    retry: str = ""
+    /// The model said it is done, but the screen has not been checked yet.
+    done_text: Option<str> = .None
+    /// A step of this turn should have changed the screen.
+    expects_change: bool = false
+    still: u64 = 0
+    asked_at: u64 = 0
+    grace_until: u64 = 0
+    turns: u64 = 0
+    failures: u64 = 0
+    person_until: u64 = 0
+
+    last_id: u64 = 0
+    look_id: u64 = 0
+    model_id: u64 = 0
+    act_id: u64 = 0
+    quiet_id: u64 = 0
+}
+
+pub fn Agent.busy(a: Agent) -> bool { !(a.phase == .Idle) }
+
+/// The last step failed or changed nothing.
+pub fn Agent.in_trouble(a: Agent) -> bool { a.failures > 0 || a.still > 0 }
+
+priv fn next_id(mut a: Agent) -> u64 {
+    a.last_id += 1
+    a.last_id
+}
+
+priv fn note(mut a: Agent, line: str) {
+    a.history.push(line.clone())
+    while a.history.len() > MOST_HISTORY { let _ = a.history.remove(0) ?? "" }
+}
+
+/// Ends whatever the model and the hands are doing, but keeps the request and its history.
+priv fn drop_work(mut a: Agent, mut out: Vec<Effect>) {
+    if a.model_id != 0 { out.push(.CancelModel(a.model_id)) }
+    if a.act_id != 0 { out.push(.StopHands) }
+    a.look_id = 0
+    a.model_id = 0
+    a.act_id = 0
+    a.quiet_id = 0
+    a.queue.clear()
+    a.approval = .None
+    a.approved = false
+    a.done_text = .None
+}
+
+priv fn finish(mut a: Agent, how: End, mut out: Vec<Effect>) {
+    drop_work(mut a, mut out)
+    a.phase = .Idle
+    if a.early && how == .Done { a.already_did = plain(a.goal) }
+    a.early = false
+    if how == .Done { a.retry = "" }
+    out.push(.Finished(how))
+}
+
+priv fn look(mut a: Agent, mut out: Vec<Effect>) {
+    if a.turns >= MOST_TURNS {
+        out.push(.Say("I've taken $MOST_TURNS turns on this, so I stopped. Say “continue” if I should go on."))
+        finish(mut a, .Failed, mut out)
+        return
+    }
+    a.quick = false
+    a.turns += 1
+    a.phase = .Looking
+    a.look_id = next_id(mut a)
+    out.push(.Look(a.look_id))
+}
+
+/// Begins a request. With `early`, the person has not finished the sentence yet.
+pub fn Agent.start(mut a: Agent, goal: str, early: bool, now: u64, mut out: Vec<Effect>) {
+    drop_work(mut a, mut out)
+    a.goal = goal.clone()
+    a.early = early
+    a.turns = 0
+    a.failures = 0
+    a.person_until = 0
+    a.still = 0
+    a.expects_change = false
+    a.already_did = ""
+    if !early { note(mut a, "The person said: $goal") }
+    if instant(goal) is .Some(quick) {
+        match quick {
+            .Stop => { finish(mut a, .Stopped, mut out); return }
+            .Do(action) => { do_quick(mut a, action, now, mut out); return }
+            .Again => if !a.retry.is_empty() {
+                a.goal = a.retry.clone()
+                if instant(a.goal) is .Some(.Do(action)) { do_quick(mut a, action, now, mut out); return }
+                look(mut a, mut out)
+                return
+            } else if a.last_quick is .Some(last) {
+                let once_more = last.clone()
+                do_quick(mut a, once_more, now, mut out)
+                return
+            }
+            .Remember { .. } | .Forget => {}
+        }
+    }
+    look(mut a, mut out)
+}
+
+/// The person named this one step themselves, so it needs no model and no question.
+priv fn do_quick(mut a: Agent, action: Action, now: u64, mut out: Vec<Effect>) {
+    // What was read for the last request says nothing about the screen now.
+    a.reading = Reading {}
+    a.last_quick = .Some(action.clone())
+    a.queue.push(action.clone())
+    a.model_done = true
+    a.quick = true
+    a.steps_this_turn = 0
+    a.phase = .Thinking
+    pump(mut a, now, mut out)
+}
+
+/// The sentence is complete. Keeps the early work if the words did not change.
+pub fn Agent.heard_all(mut a: Agent, said: str, now: u64, mut out: Vec<Effect>) {
+    if !a.early { return }
+    let same = plain(said) == plain(a.goal)
+    a.early = false
+    if same { note(mut a, "The person said: $said"); pump(mut a, now, mut out); return }
+    a.start(said, false, now, mut out)
+}
+
+/// The person said something more while Rakta was working.
+pub fn Agent.add(mut a: Agent, said: str, mut out: Vec<Effect>) {
+    if instant(said) is .Some(quick) && quick is .Stop { a.stop(mut out); return }
+    drop_work(mut a, mut out)
+    note(mut a, "The person added: $said")
+    a.goal = "${a.goal}\nThen the person added: $said"
+    a.turns = 0
+    a.still = 0
+    look(mut a, mut out)
+}
+
+pub fn Agent.saw(mut a: Agent, id: u64, move reading: Reading, picture: Picture, mut out: Vec<Effect>) {
+    if id != a.look_id || id == 0 { return }
+    a.look_id = 0
+    a.reading = move reading
+    a.picture = picture
+    if a.grid && picture.exists() {
+        a.picture.w = 1000.0
+        a.picture.h = 1000.0
+    }
+    a.expects_change = false
+    a.splitter = Splitter {}
+    a.queue.clear()
+    a.model_done = false
+    a.wants_look = false
+    a.steps_this_turn = 0
+    a.said_something = false
+    a.phase = .Thinking
+    a.model_id = next_id(mut a)
+    let text = a.message()
+    out.push(.AskModel { id: a.model_id, message: move text, picture: picture.exists() && !a.blind })
+}
+
+/// The message for the model. Built again when it turns out that the model cannot see pictures.
+pub fn Agent.message(a: Agent) -> str { message(a) }
+
+pub fn Agent.text(mut a: Agent, id: u64, piece: str, now: u64, mut out: Vec<Effect>) {
+    if id != a.model_id || id == 0 { return }
+    let ready = a.splitter.take(piece)
+    for line in ready {
+        match try std.json.decode<Action>(line) {
+            .Ok(action) => a.queue.push(action.clone())
+            .Err(_) => {
+                // The steps after it were planned on top of it, so they no longer fit.
+                note(mut a, "One of your steps could not be read, so nothing after it ran: $line")
+                if a.model_id != 0 { out.push(.CancelModel(a.model_id)) }
+                a.model_id = 0
+                a.model_done = true
+                a.wants_look = true
+                break
+            }
+        }
+    }
+    pump(mut a, now, mut out)
+}
+
+/// The model finished, or `problem` says why it could not.
+pub fn Agent.model_ended(mut a: Agent, id: u64, problem: str, now: u64, mut out: Vec<Effect>) {
+    if id != a.model_id || id == 0 { return }
+    a.model_id = 0
+    if !problem.is_empty() {
+        out.push(.Say(problem.clone()))
+        finish(mut a, .Failed, mut out)
+        return
+    }
+    a.model_done = true
+    pump(mut a, now, mut out)
+}
+
+/// Runs waiting steps until one needs time, the person, or a new look.
+priv fn pump(mut a: Agent, now: u64, mut out: Vec<Effect>) {
+    while a.act_id == 0 && !(a.phase == .Asking) && !(a.phase == .Idle) {
+        if a.queue.is_empty() {
+            if a.model_done { end_turn(mut a, mut out) }
+            return
+        }
+        if a.early && !a.queue[0].fine_while_talking() { return }
+        let hands = a.queue[0].uses_hands()
+        if hands && now < a.person_until {
+            a.phase = .Waiting
+            out.push(.Wake((a.person_until - now) / 1_000_000 + 20))
+            return
+        }
+        let step = a.queue.remove(0) ?? Action {}
+        if hands { act(mut a, move step, now, mut out) } else { tell(mut a, move step, mut out) }
+    }
+}
+
+/// Steps that only talk or draw.
+priv fn tell(mut a: Agent, move step: Action, mut out: Vec<Effect>) {
+    let text = (step.text ?? "").clone()
+    a.said_something = true
+    match step.do {
+        "say" => {
+            note(mut a, "You said: $text")
+            out.push(.Say(move text))
+        }
+        "ask" => {
+            note(mut a, "You asked: $text")
+            out.push(.Say(move text))
+            finish(mut a, .Done, mut out)
+        }
+        "done" => {
+            // Said in the same breath as the steps, before their result could be seen.
+            if a.steps_this_turn > 0 && a.expects_change {
+                a.done_text = .Some(move text)
+                a.queue.clear()
+                settle(mut a, mut out)
+                return
+            }
+            note(mut a, "You finished: $text")
+            if !text.is_empty() { out.push(.Say(move text)) }
+            finish(mut a, .Done, mut out)
+        }
+        "look" => {
+            a.wants_look = true
+            a.queue.clear()
+            if a.model_id != 0 { out.push(.CancelModel(a.model_id)) }
+            a.model_id = 0
+            a.model_done = true
+        }
+        "draw" => {
+            note(mut a, "You drew a ${step.shape ?? "mark"} $text")
+            out.push(.Draw(move step))
+        }
+        "clear" => out.push(.ClearDrawings)
+        "style" => out.push(.Restyle { text: step.color ?? "", back: step.back ?? "" })
+        _ => note(mut a, "There is no step called ${step.do}.")
+    }
+}
+
+/// Steps that touch the Mac. Every one of them passes through `judge`.
+priv fn act(mut a: Agent, move step: Action, now: u64, mut out: Vec<Effect>) {
+    let what = step.describe(a.reading.target(step, a.picture))
+    let verdict = if a.only_show && step.do != "wait" { Verdict.Refuse("The person turned on “show me, don't touch”. Use only draw and say.") }
+        else if a.approved { Verdict.Allow }
+        else if a.quick { judge_named(step) }
+        else { judge(step, a.reading, a.picture, a.every_step) }
+    a.approved = false
+    match verdict {
+        .Refuse(why) => failed(mut a, "Not done: $what. $why", mut out)
+        .Ask(why) => {
+            a.approval = .Some(Approval { what: move what, why: why.clone() })
+            let _ = try a.queue.insert(0, move step)
+            a.asked_at = now
+            a.phase = .Asking
+        }
+        .Allow => {
+            if step.should_show() { a.expects_change = true }
+            step.by_mouse = if a.still > 0 && step.do == "click" { .Some(true) } else { .None }
+            a.current = move what
+            a.act_id = next_id(mut a)
+            a.steps_this_turn += 1
+            a.phase = .Acting
+            out.push(.Act { id: a.act_id, action: move step })
+        }
+    }
+}
+
+/// A step did not work, so the rest of the plan no longer fits. Look again.
+priv fn failed(mut a: Agent, line: str, mut out: Vec<Effect>) {
+    note(mut a, line)
+    a.failures += 1
+    drop_work(mut a, mut out)
+    if a.failures >= MOST_FAILURES {
+        out.push(.Say("This isn't working, so I stopped. Try saying it another way."))
+        finish(mut a, .Failed, mut out)
+        return
+    }
+    settle(mut a, mut out)
+}
+
+pub fn Agent.acted(mut a: Agent, id: u64, ok: bool, problem: str, now: u64, mut out: Vec<Effect>) {
+    if id != a.act_id || id == 0 { return }
+    a.act_id = 0
+    if !ok { failed(mut a, "Did not work: ${a.current}. $problem", mut out); return }
+    a.failures = 0
+    note(mut a, "Done: ${a.current}")
+    a.phase = .Thinking
+    pump(mut a, now, mut out)
+}
+
+/// macOS does not let Rakta control this app yet. Only the person can change that.
+pub fn Agent.locked_out(mut a: Agent, id: u64, app: str, bundle: str, mut out: Vec<Effect>) {
+    if id != a.act_id || id == 0 { return }
+    a.act_id = 0
+    note(mut a, "Did not work: ${a.current}. macOS has not allowed Rakta to control ${if app.is_empty() { "the whole Mac" } else { app }} yet, so the person was asked.")
+    out.push(.AskControl(bundle.clone()))
+    out.push(.Say(if app.is_empty() { ONLY_SOME_APPS } else { "macOS does not let me control $app. Allow it for Rakta in the window that opens, then say “try again”." }))
+    a.retry = a.goal.clone()
+    finish(mut a, .Failed, mut out)
+}
+
+priv fn settle(mut a: Agent, mut out: Vec<Effect>) {
+    a.phase = .Settling
+    a.quiet_id = next_id(mut a)
+    out.push(.WaitQuiet(a.quiet_id))
+}
+
+priv fn end_turn(mut a: Agent, mut out: Vec<Effect>) {
+    // An instant command is complete by itself.
+    if a.quick { finish(mut a, .Done, mut out); return }
+    if a.steps_this_turn > 0 || a.wants_look { settle(mut a, mut out); return }
+    let words = a.splitter.words()
+    if !words.is_empty() {
+        note(mut a, "You said: $words")
+        out.push(.Say(move words))
+        finish(mut a, .Done, mut out)
+        return
+    }
+    if a.said_something { finish(mut a, .Done, mut out); return }
+    a.failures += 1
+    failed(mut a, "Your answer was empty. Answer with steps.", mut out)
+}
+
+/// The screen is still again. `changed` says whether anything on it moved since the last step.
+pub fn Agent.quiet(mut a: Agent, id: u64, changed: bool, mut out: Vec<Effect>) {
+    if id != a.quiet_id || id == 0 { return }
+    a.quiet_id = 0
+    if changed || !a.expects_change { a.still = 0 } else {
+        a.still += 1
+        note(mut a, "Nothing on the screen changed after that. It may not have worked.")
+        // Pressing did nothing, and then neither did the mouse: macOS is keeping the clicks.
+        if a.still >= (if a.weak_hands { 2 } else { MOST_STILL }) {
+            out.push(.Say(if a.weak_hands { ONLY_SOME_APPS } else { "Nothing changes when I do that, so I stopped. Try saying it another way." }))
+            if a.weak_hands { out.push(.AskControl("")) }
+            finish(mut a, .Failed, mut out)
+            return
+        }
+    }
+    if a.done_text is .Some(text) && a.still == 0 {
+        let last = text.clone()
+        note(mut a, "You finished: $last")
+        if !last.is_empty() { out.push(.Say(move last)) }
+        finish(mut a, .Done, mut out)
+        return
+    }
+    a.done_text = .None
+    look(mut a, mut out)
+}
+
+/// The person moved the mouse or typed. They always win.
+pub fn Agent.took_over(mut a: Agent, now: u64, mut out: Vec<Effect>) {
+    if a.phase == .Idle || a.phase == .Asking || now < a.grace_until { return }
+    a.person_until = now + PERSON_REST_NS
+    if a.act_id == 0 { return }
+    let line = "The person used the mouse or keyboard during: ${a.current}. The screen may be different now."
+    drop_work(mut a, mut out)
+    note(mut a, line)
+    a.phase = .Waiting
+    out.push(.Wake(PERSON_REST_NS / 1_000_000 + 20))
+}
+
+pub fn Agent.tick(mut a: Agent, now: u64, mut out: Vec<Effect>) {
+    if !(a.phase == .Waiting) { return }
+    if now < a.person_until {
+        out.push(.Wake((a.person_until - now) / 1_000_000 + 20))
+        return
+    }
+    // The screen may have changed under the plan, so plan again.
+    drop_work(mut a, mut out)
+    look(mut a, mut out)
+}
+
+pub fn Agent.allow(mut a: Agent, now: u64, mut out: Vec<Effect>) {
+    if !(a.phase == .Asking) || now < a.asked_at + READ_FIRST_NS { return }
+    a.approval = .None
+    a.approved = true
+    a.person_until = 0
+    a.grace_until = now + GRACE_NS
+    a.phase = .Thinking
+    note(mut a, "The person allowed the next step.")
+    pump(mut a, now, mut out)
+}
+
+pub fn Agent.refuse(mut a: Agent, mut out: Vec<Effect>) {
+    if !(a.phase == .Asking) { return }
+    note(mut a, "The person did not allow a step, so you stopped.")
+    finish(mut a, .Stopped, mut out)
+}
+
+pub fn Agent.stop(mut a: Agent, mut out: Vec<Effect>) {
+    if a.phase == .Idle { return }
+    note(mut a, "The person stopped you.")
+    out.push(.StopHands)
+    finish(mut a, .Stopped, mut out)
+}

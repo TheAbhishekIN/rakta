@@ -1,0 +1,216 @@
+/// Everything Rakta remembers while it runs, and every message its windows can send.
+namespace rakta.app
+
+@derive(Copy, Eq, Show)
+pub enum Win { Bar, Overlay, Settings }
+
+@derive(Copy, Eq, Show)
+pub enum Page { Model, Behavior, Voice, Permissions }
+
+@derive(Copy, Eq, Show)
+pub enum Switch { Fastest, EveryStep, OnlyShow, OpenAtLogin, EarlyStart, Speak, OnlineSpeech }
+
+pub enum Msg {
+    /// macOS has something to tell. See events.blood.
+    MacWake
+    /// Agent.tick
+    Tick
+    /// The words have not changed since this count, so an early start is worth it.
+    WordsHeldStill { count: u64 }
+    /// Send the last model request again.
+    TryAgain { id: u64 }
+    CheckPermissions
+    RaiseBar
+    /// The bar's window is ready: let the bar slide out.
+    ShowBar
+    /// The bar has slid back in: close its window.
+    BarGone
+    /// The bar has finished changing size, so its window can be exactly as tall.
+    FitBar { count: u64 }
+    /// New drawings are on the overlay: let them draw themselves.
+    ShowMarks
+    /// This drawing has been there long enough.
+    FadeMark { id: u64 }
+    DropMark { id: u64 }
+    /// The check mark or the warning on the drop has been seen.
+    Rested { count: u64 }
+    /// Nobody has spoken since this count, so the microphone turns itself off.
+    QuietRoom { count: u64 }
+
+    Stop
+    Allow
+    Refuse
+    ToggleMic
+    CloseBar
+    ClearDrawings
+
+    OpenSettings
+    CloseSettings
+    ShowPage { page: u64 }
+    PickProvider { index: u64 }
+    AddKey
+    RemoveKey
+    LoadModels
+    OpenModelList { list: u64 }
+    FindModel { text: str }
+    /// For the list that is open.
+    PickModel { index: u64 }
+    CustomBase { text: str }
+    ModelName { text: str }
+    Flip { it: Switch }
+    PickShortcut { index: u64 }
+    PointerSpeed { value: f32 }
+    Language { text: str }
+    ResetColors
+    ForgetNotes
+    CopyReply
+    AskPermission { name: str }
+}
+
+/// A drawing on the overlay, in points from the overlay's top left corner.
+@derive(Eq, Show)
+pub struct Mark {
+    shape: str
+    /// Never used twice, so each drawing has its own motion.
+    id: u64 = 0
+    /// False for a moment, then it draws itself.
+    shown: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    to_x: f32 = 0.0
+    to_y: f32 = 0.0
+    text: str = ""
+    color: str = ""
+}
+
+/// The model request that is under way.
+pub struct Request {
+    id: u64 = 0
+    message: str = ""
+    model: str = ""
+    picture: bool = false
+    format: rakta.providers.Format = .OpenAI
+    /// Lines that were not part of the stream. Usually an error in JSON.
+    body: str = ""
+    problem: str = ""
+    began: bool = false
+    retried: bool = false
+    /// Sent without the settings that only some models understand.
+    simple: bool = false
+}
+
+pub struct App {
+    agent: rakta.agent.Agent = rakta.agent.Agent {}
+    settings: rakta.store.Settings = rakta.store.Settings {}
+    permissions: rakta.mac.Permissions = rakta.mac.Permissions {}
+    /// Reused for every event, so nothing is allocated while events stream in.
+    buffer: Vec<u8> = []
+
+    /// The bar's window is open.
+    bar_open: bool = false
+    /// The bar is out. False while it slides away.
+    bar_shown: bool = false
+    /// How tall the bar is, and how tall its window is while the bar moves.
+    bar_high: f32 = 0.0
+    bar_window: f32 = 60.0
+    bar_changes: u64 = 0
+    /// How tall the menu bar is. The bar stays below it, so it never hides an icon.
+    menu_bar: f32 = 0.0
+    /// How the last request ended. Shown on the drop for a moment.
+    ended: Option<rakta.agent.End> = .None
+    endings: u64 = 0
+    /// What Rakta last said, and what it last heard.
+    reply: str = ""
+    heard: str = ""
+    heard_count: u64 = 0
+    listening: bool = false
+    /// The person wanted to talk, but macOS asked for a permission first.
+    wants_to_talk: bool = false
+    /// The shortcut is held down, so listening ends when it is let go.
+    holding: bool = false
+    level: f32 = 0.0
+
+    marks: Vec<Mark> = []
+    /// Where Rakta last clicked.
+    ping: Option<Mark> = .None
+    marks_made: u64 = 0
+    /// Where Rakta's drop cursor is, in points from the overlay's top left corner.
+    cursor_x: f32 = 0.0
+    cursor_y: f32 = 0.0
+    /// It flies in a curve: up first when it climbs, and down last when it falls.
+    cursor_climbs: bool = false
+    /// The person asked macOS for less movement.
+    calm: bool = false
+    /// The display the overlay covers.
+    area: rakta.agent.Picture = rakta.agent.Picture {}
+    just_opened_something: bool = false
+    request: Request = Request {}
+
+    settings_open: bool = false
+    page: Page = .Model
+    has_key: bool = false
+    /// Why the shortcut could not be changed.
+    shortcut_note: str = ""
+    opens_at_login: bool = false
+    models: Vec<str> = []
+    models_note: str = ""
+    models_body: str = ""
+    models_id: u64 = 0
+    /// Which model list is open: 0 none, 1 best, 2 fastest.
+    open_list: u64 = 0
+    /// What was typed to find a model.
+    find: str = ""
+}
+
+pub fn App.provider(s: App) -> rakta.providers.Provider {
+    rakta.providers.provider(s.settings.provider, s.settings.custom_base)
+}
+
+/// Why Rakta cannot start yet, or nothing.
+pub fn App.missing(s: App) -> str {
+    let p = s.provider()
+    if p.base.is_empty() { return "Add your provider's web address in Settings first." }
+    if p.needs_key && !s.has_key { return "Add your ${p.name} API key in Settings first." }
+    if s.settings.model().is_empty() { return "Choose a model in Settings first." }
+    s.not_allowed()
+}
+
+/// Everything the person still has to do before they can talk to Rakta, one thing at a time.
+pub fn App.to_do(s: App) -> str {
+    let missing = s.missing()
+    if !missing.is_empty() { return missing }
+    if s.permissions.microphone && s.permissions.speech { "" } else { "Allow the microphone and speech recognition in Settings first." }
+}
+
+/// Even a command that needs no model needs this.
+pub fn App.not_allowed(s: App) -> str {
+    if s.permissions.control { "" } else { "Allow Rakta to control your Mac in Settings first." }
+}
+
+/// "click the button" becomes "Click the button".
+priv fn capital(text: str) -> str {
+    if text.is_empty() || text.byte(0) < 'a' || text.byte(0) > 'z' { return text.clone() }
+    let first = std.text.ascii_upper_str(text[0..1].clone()).clone()
+    let rest = text[1..text.len()].clone()
+    "$first$rest"
+}
+
+/// One or two words about what is happening.
+pub fn App.status(s: App) -> str {
+    match s.agent.phase {
+        .Idle => if s.listening { "Listening" } else { "Ready" }
+        .Looking => "Looking"
+        .Thinking => "Thinking"
+        .Acting => if s.agent.current == "wait" { "Waiting a moment" } else { capital(s.agent.current) }
+        .Settling => "Checking"
+        .Asking => "Needs your OK"
+        .Waiting => "Waiting for your mouse"
+    }
+}
+
+test "what Rakta is doing can have any letters in it" {
+    assert capital("click the button “Play”") == "Click the button “Play”"
+    assert capital("नमस्ते") == "नमस्ते"
+}

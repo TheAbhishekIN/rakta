@@ -1,0 +1,264 @@
+/// The Settings window: four pages of simple cards.
+namespace rakta.screens
+
+const PAGES: [str; 4] = ["Model", "Behavior", "Voice", "Permissions"]
+const SHORTCUTS: [str; 3] = ["Control + Shift + Space", "Option + Space", "Control + Option + R"]
+const SHORT: [str; 3] = ["⌃ ⇧ Space", "⌥ Space", "⌃ ⌥ R"]
+const MOST_MODELS: u64 = 10
+
+pub fn settings(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    let back = v.style(ui.Style { bg: .Some(ui.Color.srgb(19, 14, 16, 1.0)), pad: ui.Insets { left: 24.0, top: 44.0, right: 24.0, bottom: 0.0 } })
+    v.key(.Escape, ui.Mods {}, .CloseSettings)
+    v.col("settings", ui.Box { style: back, h: .Fill, gap: 16.0 }) { mut v =>
+        header(s, mut v)
+        pages(s, mut v)
+        v.scroll("page", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { bottom: 24.0 } }) { mut v =>
+            match s.page {
+                .Model => if s.open_list == 0 { model(s, mut v) } else { choose_model(s, mut v) }
+                .Behavior => behavior(s, mut v)
+                .Voice => voice(s, mut v)
+                .Permissions => permissions(s, mut v)
+            }
+        }
+    }
+}
+
+priv fn header(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    let missing = s.to_do()
+    v.row("header", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        living_drop("drop", 46.0, if missing.is_empty() { .Listen } else { .Rest }, 0.0, mut v)
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("name", if missing.is_empty() { "Rakta is ready" } else { "Almost ready" }, v.style(bold(19.0, white(1.0))))
+            let what = if missing.is_empty() { "Press ${SHORTCUTS[s.settings.shortcut % 3]} and say what you need." } else { missing.replace(" in Settings first", "") }
+            v.text("what", what, v.style(words(13.0, if missing.is_empty() { white(0.6) } else { ui.Color.srgb(255, 178, 102, 1.0) })))
+        }
+    }
+}
+
+priv fn pages(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    let now: u64 = match s.page { .Model => 0, .Behavior => 1, .Voice => 2, .Permissions => 3 }
+    let shell = v.style(ui.Style { bg: .Some(surface(0)), radius: 12.0, pad: ui.Insets.all(3.0) })
+    v.row("pages", ui.Box { style: shell, gap: 2.0 }) { mut v =>
+        for i in 0u64..4 {
+            let on = i == now
+            let look = v.style(ui.Style { bg: .Some(surface(if on { 3 } else { 0 })), hover_bg: .Some(surface(if on { 3 } else { 1 })), radius: 9.5, animate: true })
+            v.row_ix(i, ui.Box { style: look, h: .Fixed { pt: 31.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text_box("name", PAGES[i], .Hug, .Hug, v.style(ui.Style { color: .Some(white(if on { 1.0 } else { 0.62 })), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } }))
+                v.on_click(.ShowPage(i))
+            }
+        }
+    }
+}
+
+priv fn heading(key: str, text: str, mut v: ui.View<rakta.app.Msg>) { v.text(key, text, v.style(bold(13.0, white(0.95)))) }
+priv fn hint(key: str, text: str, mut v: ui.View<rakta.app.Msg>) { v.text(key, text, v.style(words(12.0, white(0.55)))) }
+
+/// A switch with its meaning beside it.
+priv fn setting(key: str, title: str, why: str, on: bool, it: rakta.app.Switch, mut v: ui.View<rakta.app.Msg>) {
+    v.row(key, ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            heading("title", title, mut v)
+            hint("why", why, mut v)
+        }
+        toggle("switch", on, .Flip(it), mut v)
+    }
+}
+
+/// The thin line between two settings in one card.
+priv fn line(key: str, mut v: ui.View<rakta.app.Msg>) {
+    v.spacer_styled(key, .Fill, .Fixed { pt: 1.0 }, v.style(ui.Style { bg: .Some(surface(1)) }))
+}
+
+priv fn model(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    let p = s.provider()
+    let c = s.settings.choice(s.settings.provider)
+    v.col("provider", ui.Box { style: card(mut v), gap: 10.0 }) { mut v =>
+        heading("title", "Who should think for Rakta?", mut v)
+        let all = rakta.providers.providers()
+        v.col("tiles", ui.Box { gap: 8.0 }) { mut v =>
+            for r in 0..(all.len() + 2) / 3 {
+                v.row_ix(r, ui.Box { gap: 8.0 }) { mut v =>
+                    for i in r * 3..r * 3 + 3 { if i < all.len() { choice(i, if all[i].id == "ollama" { "On this Mac" } else { all[i].name }, all[i].id == s.settings.provider, .PickProvider(i), mut v) } }
+                }
+            }
+        }
+        if p.id == "custom" {
+            v.field("base", "Web address, such as https://example.com/v1", s.settings.custom_base, ui.FieldSpec {}, { move t => rakta.app.Msg.CustomBase(move t) })
+            hint("base-hint", "It must understand OpenAI's chat format.", mut v)
+        }
+        if p.needs_key {
+            v.row("key", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.icon_styled("icon", if s.has_key { "checkmark.seal.fill" } else { "key.fill" }, ui.Size { w: 17.0, h: 17.0 }, ui.IconSpec { pt_size: 14.0 }, v.style(ui.Style { color: .Some(if s.has_key { ui.Color.srgb(80, 210, 120, 1.0) } else { white(0.6) }) }))
+                v.text_box("state", if s.has_key { "Key saved in your Keychain" } else { "Rakta needs your ${p.name} key" }, .Fill, .Hug, v.style(words(12.5, white(0.8))))
+                if s.has_key {
+                    pill("remove", "Remove", false, .RemoveKey, mut v)
+                    pill("change", "Change…", false, .AddKey, mut v)
+                } else { pill("add", "Add key…", true, .AddKey, mut v) }
+            }
+        }
+    }
+    v.col("models", ui.Box { style: card(mut v), gap: 11.0 }) { mut v =>
+        if !s.models_note.is_empty() { hint("note", s.models_note, mut v) }
+        if s.models.is_empty() {
+            heading("title", "Model", mut v)
+            v.field("name", "Model name", c.best, ui.FieldSpec {}, { move t => rakta.app.Msg.ModelName(move t) })
+            pill("load", "Load the list again", false, .LoadModels, mut v)
+        } else {
+            model_row("best", "Model", c.best, 1, mut v)
+            line("line", mut v)
+            model_row("fast", "Model for Fastest", c.fast, 2, mut v)
+        }
+        line("line2", mut v)
+        setting("speed", "Fastest", "Use the quicker model. It makes more mistakes.", s.settings.fastest, .Fastest, mut v)
+        if c.no_pictures { hint("blind", "This model can't see pictures, so Rakta describes the screen to it in words.", mut v) }
+    }
+    hint("privacy", "When you ask for something, a picture of your screen and the text in the app in front go to this provider. Rakta itself keeps none of it.", mut v)
+}
+
+priv fn model_row(key: str, title: str, name: str, list: u64, mut v: ui.View<rakta.app.Msg>) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.text_box("title", title, .Fill, .Hug, v.style(bold(13.0, white(0.95))))
+        pill("name", if name.is_empty() { "Choose…" } else { name }, false, .OpenModelList(list), mut v)
+    }
+}
+
+/// Some providers list hundreds of models, so this is a search, not one long list.
+priv fn choose_model(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    let c = s.settings.choice(s.settings.provider)
+    let now = if s.open_list == 2 { c.fast.clone() } else { c.best.clone() }
+    let found = matching(s.models, s.find)
+    v.col("choose", ui.Box { style: card(mut v), gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text_box("title", if s.open_list == 2 { "Choose the model for Fastest" } else { "Choose a model" }, .Fill, .Hug, v.style(bold(13.0, white(0.95))))
+            pill("back", "Back", false, .OpenModelList(0), mut v)
+        }
+        v.field("find", "Type part of its name", s.find, ui.FieldSpec {}, { move t => rakta.app.Msg.FindModel(move t) })
+        v.col("found", ui.Box { gap: 2.0 }) { mut v =>
+            for n in 0..found.len() {
+                if n == MOST_MODELS { break }
+                let i = found[n]
+                let on = s.models[i] == now
+                let look = v.style(ui.Style { bg: .Some(if on { ui.Color.srgb(88, 16, 28, 1.0) } else { surface(0) }), hover_bg: .Some(surface(2)), radius: 8.0, pad: ui.Insets { left: 12.0, right: 12.0 } })
+                v.row_ix(i, ui.Box { style: look, h: .Fixed { pt: 31.0 }, align: .Center }) { mut v =>
+                    v.text("name", s.models[i], v.style(words(13.0, white(0.95))))
+                    v.on_click(.PickModel(i))
+                }
+            }
+        }
+        if found.is_empty() { hint("none", "No model has that in its name.", mut v) }
+        if found.len() > MOST_MODELS { hint("more", "${found.len() - MOST_MODELS} more. Type to find them.", mut v) }
+    }
+}
+
+/// The places of the models whose name has these letters, in any case.
+priv fn matching(models: Vec<str>, find: str) -> Vec<u64> {
+    let want = find.trim().ascii_lower_str()
+    let found: Vec<u64> = []
+    for i in 0..models.len() { if models[i].ascii_lower_str().contains(want) { found.push(i) } }
+    found
+}
+
+test "finding a model by part of its name" {
+    let all: Vec<str> = ["alpha-Pro", "alpha-mini", "beta"]
+    assert matching(all, " PRO ").len() == 1
+    assert matching(all, "alpha").len() == 2
+    assert matching(all, "").len() == 3
+    assert matching(all, "zzz").is_empty()
+}
+
+priv fn behavior(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    v.col("shortcut", ui.Box { style: card(mut v), gap: 10.0 }) { mut v =>
+        heading("title", "Shortcut", mut v)
+        v.row("choices", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0u64..3 { choice(i, SHORT[i], i == s.settings.shortcut, .PickShortcut(i), mut v) }
+        }
+        hint("why", "Hold to talk, and let go to send. Or tap once and just talk. While Rakta works, a tap stops it. So does saying “stop”, or pressing Esc twice.", mut v)
+        if !s.shortcut_note.is_empty() { hint("note", s.shortcut_note, mut v) }
+    }
+    v.col("care", ui.Box { style: card(mut v), gap: 10.0 }) { mut v =>
+        setting("every", "Ask me before every step", "Rakta always asks before it sends, deletes, buys or shares. This makes it ask every time.", s.settings.every_step, .EveryStep, mut v)
+        line("line", mut v)
+        setting("show", "Show me, don't touch", "Rakta explains, points and draws, but never clicks or types.", s.settings.only_show, .OnlyShow, mut v)
+        line("line2", mut v)
+        setting("login", "Open when I log in", "Rakta waits quietly in the menu bar.", s.opens_at_login, .OpenAtLogin, mut v)
+    }
+    v.col("look", ui.Box { style: card(mut v), gap: 10.0 }) { mut v =>
+        heading("speed", "Pointer speed", mut v)
+        ui.kit.slider(mut v, "pointer", "Pointer speed", s.settings.pointer_speed.to_f32(), ui.kit.SliderSpec { min: 800.0, max: 9000.0, step: 200.0, width: 260.0 }, THEME, { x => rakta.app.Msg.PointerSpeed(x) })
+        line("line", mut v)
+        v.row("colors", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                heading("title", "Colors", mut v)
+                hint("why", "Ask Rakta to change them: “use black text on yellow”.", mut v)
+            }
+            pill("reset", "Reset", false, .ResetColors, mut v)
+        }
+    }
+    memory(s, mut v)
+}
+
+/// What Rakta was asked to remember.
+priv fn memory(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    v.col("memory", ui.Box { style: card(mut v), gap: 8.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                heading("title", "Memory", mut v)
+                hint("why", "Say “remember that I use Chrome”. These notes go to your model with each request.", mut v)
+            }
+            if !s.settings.notes.is_empty() { pill("forget", "Forget all", false, .ForgetNotes, mut v) }
+        }
+        for i in 0..s.settings.notes.len() { v.row_ix(i, ui.Box {}) { mut v => v.text("note", "• ${s.settings.notes[i]}", v.style(words(12.5, white(0.85)))) } }
+    }
+}
+
+/// Things to say that need no model, so they also work before a key is added.
+priv fn examples(mut v: ui.View<rakta.app.Msg>) {
+    v.col("examples", ui.Box { style: card(mut v), gap: 6.0 }) { mut v =>
+        heading("title", "Try saying", mut v)
+        hint("one", "“Open Safari”   “Scroll down a bit”   “Next tab”   “Again”", mut v)
+        hint("two", "“Type hello”   “Press command S”   “Zoom in”   “Undo”   “Stop”", mut v)
+        hint("three", "These are instant and need no key. Anything else goes to your model.", mut v)
+    }
+}
+
+priv fn voice(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    examples(mut v)
+    v.col("talk", ui.Box { style: card(mut v), gap: 12.0 }) { mut v =>
+        setting("early", "Start while I'm still talking", "Faster, but may use a little more of your credit. Until you finish, Rakta only opens things, scrolls and draws.", s.settings.early_start, .EarlyStart, mut v)
+        line("line", mut v)
+        setting("speak", "Read replies aloud", "Rakta stops talking as soon as you do something.", s.settings.speak, .Speak, mut v)
+    }
+    v.col("language", ui.Box { style: card(mut v), gap: 10.0 }) { mut v =>
+        heading("title", "Language", mut v)
+        v.field("locale", "Your Mac's language. Or type one, such as en-US or hi-IN", s.settings.language, ui.FieldSpec {}, { move t => rakta.app.Msg.Language(move t) })
+        line("line", mut v)
+        setting("online", "Allow Apple's online speech recognition", "Normally your voice never leaves this Mac. Turn this on only if your language does not work offline.", s.settings.online_speech, .OnlineSpeech, mut v)
+    }
+}
+
+priv fn permission(key: str, symbol: str, title: str, why: str, given: bool, mut v: ui.View<rakta.app.Msg>) {
+    v.row(key, ui.Box { gap: 13.0, align: .Center }) { mut v =>
+        v.icon_styled("icon", symbol, ui.Size { w: 22.0, h: 22.0 }, ui.IconSpec { pt_size: 17.0 }, v.style(ui.Style { color: .Some(white(0.75)) }))
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            heading("title", title, mut v)
+            hint("why", why, mut v)
+        }
+        if given { v.icon_styled("given", "checkmark.circle.fill", ui.Size { w: 22.0, h: 22.0 }, ui.IconSpec { pt_size: 18.0 }, v.style(ui.Style { color: .Some(ui.Color.srgb(80, 210, 120, 1.0)) })) }
+        else { pill("ask", "Allow…", true, .AskPermission(key.clone()), mut v) }
+    }
+}
+
+priv fn permissions(s: rakta.app.App, mut v: ui.View<rakta.app.Msg>) {
+    v.col("list", ui.Box { style: card(mut v), gap: 13.0 }) { mut v =>
+        permission("control", "cursorarrow.click.2", "Control your Mac", if s.permissions.control && !s.permissions.every_app { "Only some apps are allowed, so clicks and typing can get lost. Turn on “Control your entire Mac and all apps” for Rakta." } else { "To click, type and read buttons in other apps." }, s.permissions.every_app, mut v)
+        line("line0", mut v)
+        permission("notice", "keyboard", "Notice your mouse and keyboard", "So Rakta stops when you take over or press Esc twice. macOS calls this Input Monitoring.", s.permissions.notice, mut v)
+        line("line1", mut v)
+        permission("screen", "macwindow", "See your screen", "For pictures of the screen. Without it, Rakta works from button names only.", s.permissions.screen, mut v)
+        line("line2", mut v)
+        permission("microphone", "mic", "Microphone", "To talk to Rakta.", s.permissions.microphone, mut v)
+        line("line3", mut v)
+        permission("speech", "waveform", "Speech recognition", "Turns your voice into text on this Mac.", s.permissions.speech, mut v)
+    }
+    hint("restart", "If macOS still says no after you allow it, quit Rakta and open it again.", mut v)
+}

@@ -1,0 +1,46 @@
+/// Pulls whole JSON objects out of the model's answer while it is still arriving.
+/// Models sometimes add code fences, commas or line breaks; those are ignored.
+namespace rakta.agent
+
+pub struct Splitter {
+    part: std.bytes.Bytes = std.bytes.Bytes.new()
+    depth: u64 = 0
+    in_text: bool = false
+    escaped: bool = false
+    /// Words outside any object. Shown only if the model gave no steps at all.
+    prose: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Adds the next piece of the answer and returns every object that is now complete.
+pub fn Splitter.take(mut s: Splitter, piece: str) -> Vec<str> {
+    let ready: Vec<str> = []
+    for i in 0..piece.len() {
+        let c = piece.byte(i)
+        if s.depth == 0 {
+            if c == '{' {
+                s.depth = 1
+                s.part.clear()
+                s.part.push_byte(c)
+            } else { s.prose.push_byte(c) }
+            continue
+        }
+        s.part.push_byte(c)
+        if s.in_text {
+            if s.escaped { s.escaped = false }
+            else if c == '\\' { s.escaped = true }
+            else if c == '"' { s.in_text = false }
+        } else if c == '"' { s.in_text = true }
+        else if c == '{' { s.depth += 1 }
+        else if c == '}' {
+            s.depth -= 1
+            if s.depth == 0 { ready.push(s.part.to_str() ?? "") }
+        }
+    }
+    ready
+}
+
+/// The plain words the model wrote, without code fences.
+pub fn Splitter.words(s: Splitter) -> str {
+    let all = s.prose.to_str() ?? ""
+    all.replace("```json", "").replace("```", "").trim()
+}

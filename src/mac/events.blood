@@ -1,0 +1,123 @@
+/// Turns what macOS reports into plain Blood values.
+namespace rakta.mac
+
+@derive(Eq, Show)
+pub enum Event {
+    Line { id: u64, text: str }
+    HttpDone { id: u64, status: u64, text: str }
+    AppRead { id: u64, reading: rakta.agent.Reading }
+    Acted { id: u64, ok: bool, text: str }
+    /// macOS does not let Rakta control this app yet, so the step did not happen.
+    Locked { id: u64, app: str, bundle: str }
+    ScreenQuiet { id: u64, changed: bool }
+    ScreenReady
+    ScreenLost { text: str }
+    Heard { text: str, all: bool }
+    Level { level: f64 }
+    Listening
+    VoiceProblem { text: str }
+    Spoke
+    TookOver
+    StopNow
+    /// The person dropped the bar here: its left edge and its top.
+    BarMoved { left: f64, top: f64 }
+    Shortcut { how: str }
+    Menu { item: str }
+    PermissionsChanged
+    KeysChanged { saved: str }
+    Problem { text: str }
+    Unknown
+}
+
+@derive(std.Json, Copy, Eq, Show)
+/// `notice` lets Rakta see when the person takes the mouse. `control` can mean only some apps. `every_app` means all of them.
+pub struct Permissions { screen: bool = false, control: bool = false, every_app: bool = false, notice: bool = false, microphone: bool = false, speech: bool = false }
+
+pub fn read_event(json: [u8]) -> Event {
+    try { parse(json)? } catch { std.json.Bad { .. } => .Unknown }
+}
+
+priv fn parse(json: [u8]) -> Event fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let id = c.u64_or("id", 0)?
+    let kind = c.str_or("kind", "")?
+    match kind {
+        "http_line" => .Line { id, text: c.str_or("text", "")? }
+        "http_done" => .HttpDone { id, status: c.u64_or("status", 0)?, text: c.str_or("text", "")? }
+        "app_read" => .AppRead { id, reading: std.json.decode_bytes<rakta.agent.Reading>(json)? }
+        "acted" => .Acted { id, ok: c.bool_or("ok", false)?, text: c.str_or("text", "")? }
+        "locked" => .Locked { id, app: c.str_or("app", "")?, bundle: c.str_or("bundle", "")? }
+        "screen_quiet" => .ScreenQuiet { id, changed: c.bool_or("changed", true)? }
+        "screen_ready" => .ScreenReady
+        "screen_lost" => .ScreenLost(c.str_or("text", "")?)
+        "heard" => .Heard { text: c.str_or("text", "")?, all: c.bool_or("final", false)? }
+        "level" => .Level(c.f64_or("level", 0.0)?)
+        "listening" => .Listening
+        "voice_problem" => .VoiceProblem(c.str_or("text", "")?)
+        "spoke" => .Spoke
+        "took_over" => .TookOver
+        "stop" => .StopNow
+        "bar_moved" => .BarMoved { left: c.f64_or("left", 0.0)?, top: c.f64_or("top", 0.0)? }
+        "shortcut" => .Shortcut(c.str_or("text", "")?)
+        "menu" => .Menu(c.str_or("text", "")?)
+        "permissions" => .PermissionsChanged
+        "keys" => .KeysChanged(c.str_or("saved", "")?)
+        "problem" => .Problem(c.str_or("text", "")?)
+        _ => .Unknown
+    }
+}
+
+/// The next waiting event, or none. Grows `buffer` when an event needs more room.
+pub fn next(mut buffer: Vec<u8>) -> Option<Event> needs { Mac } {
+    let size = Mac.next_event(mut buffer)
+    if size > buffer.len() {
+        buffer = Vec.filled<u8>(size + 65_536, 0)
+        size = Mac.next_event(mut buffer)
+    }
+    if size == 0 || size > buffer.len() { return .None }
+    .Some(read_event(buffer[0..size]))
+}
+
+pub fn permissions() -> Permissions needs { Mac } {
+    let b = Vec.filled<u8>(256, 0)
+    let n = Mac.permissions(mut b)
+    try { std.json.decode_bytes<Permissions>(b[0..n])? } catch { std.json.Bad { .. } => Permissions {} }
+}
+
+priv fn picture(b: Vec<u8>, n: u64) -> rakta.agent.Picture {
+    try { std.json.decode_bytes<rakta.agent.Picture>(b[0..n])? } catch { std.json.Bad { .. } => rakta.agent.Picture {} }
+}
+
+/// Keeps the newest screen picture for the next request, and says how big it is.
+pub fn hold_frame() -> rakta.agent.Picture needs { Mac } {
+    let b = Vec.filled<u8>(256, 0)
+    let n = Mac.hold_frame(mut b)
+    picture(b, n)
+}
+
+/// The display with the pointer on it.
+pub fn display() -> rakta.agent.Picture needs { Mac } {
+    let b = Vec.filled<u8>(256, 0)
+    let n = Mac.display(mut b)
+    picture(b, n)
+}
+
+pub fn saved_settings() -> str needs { Mac } {
+    let b = Vec.filled<u8>(65_536, 0)
+    let n = Mac.settings_read(mut b)
+    std.text.from_utf8_lossy(b[0..n])
+}
+
+test "events are understood" {
+    assert read_event("{\"kind\":\"acted\",\"id\":3,\"ok\":true,\"text\":\"\"}") == .Acted { id: 3, ok: true, text: "" }
+    assert read_event("{\"kind\":\"heard\",\"text\":\"hi\",\"final\":true}") == .Heard { text: "hi", all: true }
+    assert read_event("{\"kind\":\"bar_moved\",\"left\":12.5,\"top\":800}") == .BarMoved { left: 12.5, top: 800.0 }
+    assert read_event("{\"kind\":\"screen_quiet\",\"id\":4,\"changed\":false}") == .ScreenQuiet { id: 4, changed: false }
+    assert read_event("{\"kind\":\"something new\"}") == .Unknown
+    assert read_event("oops") == .Unknown
+    let e = read_event("{\"kind\":\"app_read\",\"id\":1,\"app\":\"Notes\",\"bundle\":\"n\",\"window\":\"\",\"items\":[{\"ref\":\"e1\",\"role\":\"button\",\"name\":\"New\",\"value\":\"\",\"off\":false,\"focused\":true,\"x\":1,\"y\":2,\"w\":30,\"h\":4}],\"cut\":false,\"blocked\":false}")
+    if e is .AppRead { id, reading } {
+        assert id == 1 && reading.items.len() == 1
+        assert reading.items[0].w == 30.0 && reading.items[0].focused
+    } else { assert false }
+}

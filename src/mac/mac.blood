@@ -1,0 +1,52 @@
+/// The only door to macOS. Each line matches a function in mac/rakta_mac.h.
+namespace rakta.mac
+
+pub extern service Mac {
+    fn wake_fd() -> i32 = "rk_wake_fd"
+    fn next_event(mut out: [u8]) -> u64 = "rk_next_event"
+
+    fn permissions(mut out: [u8]) -> u64 = "rk_permissions"
+    fn ask_permission(name: [u8]) = "rk_ask_permission"
+
+    fn ask_for_key(provider: [u8], title: [u8]) = "rk_ask_for_key"
+    fn has_key(provider: [u8]) -> u64 = "rk_has_key"
+    fn delete_key(provider: [u8]) = "rk_delete_key"
+
+    fn http_send(id: u64, request: [u8]) = "rk_http_send"
+    fn http_warm(address: [u8]) = "rk_http_warm"
+    fn http_cancel(id: u64) = "rk_http_cancel"
+
+    fn screen_start() = "rk_screen_start"
+    fn screen_stop() = "rk_screen_stop"
+    fn hold_frame(mut out: [u8]) -> u64 = "rk_screen_hold_frame"
+    fn wait_quiet(id: u64, quiet_ms: u64, limit_ms: u64) = "rk_screen_wait_quiet"
+    fn wants_less_motion() -> u64 = "rk_wants_less_motion"
+    fn display(mut out: [u8]) -> u64 = "rk_display"
+
+    fn read_app(id: u64) = "rk_read_app"
+    fn act(id: u64, action: [u8]) = "rk_act"
+    fn stop_hands() = "rk_stop_hands"
+    fn set_pointer_speed(points_per_second: u64) = "rk_set_pointer_speed"
+    fn watch_person() -> u64 = "rk_watch_person"
+
+    fn listen_start(locale: [u8], allow_online: u64, cancel_echo: u64) = "rk_listen_start"
+    fn listen_finish() = "rk_listen_finish"
+    fn listen_stop() = "rk_listen_stop"
+    fn speak(text: [u8]) = "rk_speak"
+    fn speak_stop() = "rk_speak_stop"
+
+    fn settings_read(mut out: [u8]) -> u64 = "rk_settings_read"
+    fn settings_save(json: [u8]) = "rk_settings_save"
+
+    fn log_start() -> u64 = "rk_log_start"
+
+    fn menubar_start() = "rk_menubar_start"
+    fn menubar_state(state: [u8]) = "rk_menubar_state"
+    fn set_shortcut(choice: u64) -> u64 = "rk_set_shortcut"
+    fn raise_bar() = "rk_raise_bar"
+    fn place_bar(left: f64, top: f64) = "rk_place_bar"
+    fn show_self() = "rk_show_self"
+    fn copy_text(text: [u8]) = "rk_copy_text"
+    fn open_at_login(choice: u64) -> u64 = "rk_open_at_login"
+    fn quit() = "rk_quit"
+}

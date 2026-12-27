@@ -1,0 +1,496 @@
+/// Plays the Mac and the model by hand and checks what the agent decides.
+namespace rakta.agent
+
+priv fn button(ref: str, name: str) -> Item { Item { ref: ref.clone(), role: "button", name: name.clone(), x: 10.0, y: 10.0, w: 40.0, h: 20.0 } }
+priv fn screen(app: str, move items: Vec<Item>) -> Reading { Reading { app: app.clone(), items: move items } }
+priv const PIC: Picture = Picture { w: 1000.0, h: 500.0, x: 0.0, y: 0.0, wide: 2000.0, high: 1000.0 }
+
+/// Drives the agent to the point where the model has answered with `answer`.
+priv fn answered(mut a: Agent, move r: Reading, answer: str, mut out: Vec<Effect>) {
+    a.start("do the thing for me", false, 0, mut out)
+    a.saw(a.look_id, move r, PIC, mut out)
+    out.clear()
+    a.text(a.model_id, answer, 0, mut out)
+}
+priv fn acts(out: Vec<Effect>) -> u64 {
+    let n: u64 = 0
+    for e in out { if e is .Act { .. } { n += 1 } }
+    n
+}
+
+test "a step runs before the answer is complete" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}\n{\"do\":\"cli", mut out)
+    assert acts(out) == 1
+    assert a.phase == .Acting
+}
+
+test "after acting it waits for the screen and looks again" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    assert a.phase == .Settling
+    a.quiet(a.quiet_id, true, mut out)
+    assert a.phase == .Looking
+    assert a.turns == 2
+}
+
+test "sending needs an OK, and nothing runs until it comes" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Mail", [button("e1", "Send")]), "{\"do\":\"click\",\"ref\":\"e1\"}{\"do\":\"done\",\"text\":\"Sent\"}", mut out)
+    assert acts(out) == 0
+    assert a.phase == .Asking
+    a.allow(READ_FIRST_NS, mut out)
+    assert acts(out) == 1
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    assert !out.contains(Effect.Say("Sent"))
+    a.quiet(a.quiet_id, true, mut out)
+    assert out.contains(Effect.Say("Sent"))
+    assert a.phase == .Idle
+}
+
+test "one OK covers one step only" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Mail", [button("e1", "Send"), button("e2", "Delete")]), "{\"do\":\"click\",\"ref\":\"e1\"}{\"do\":\"click\",\"ref\":\"e2\"}", mut out)
+    a.allow(READ_FIRST_NS, mut out)
+    a.acted(a.act_id, true, "", 0, mut out)
+    assert acts(out) == 1
+    assert a.phase == .Asking
+}
+
+test "not allowing stops everything" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Mail", [button("e1", "Send")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    a.refuse(mut out)
+    assert acts(out) == 0
+    assert a.phase == .Idle
+}
+
+test "stop ends the hands and the model" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    let act = a.act_id
+    out.clear()
+    a.stop(mut out)
+    let hands = false
+    let model = false
+    for e in out {
+        if e is .StopHands { hands = true }
+        if e is .CancelModel(_) { model = true }
+    }
+    assert hands && model
+    a.acted(act, true, "", 0, mut out)
+    assert a.phase == .Idle
+}
+
+test "the person's mouse wins, and work goes on after a rest" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    a.took_over(1_000, mut out)
+    assert a.phase == .Waiting
+    a.tick(2_000, mut out)
+    assert a.phase == .Waiting
+    a.tick(PERSON_REST_NS + 2_000, mut out)
+    assert a.phase == .Looking
+}
+
+test "while the person talks only harmless steps run" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("open my notes and write", true, 0, mut out)
+    a.saw(a.look_id, screen("Finder", [button("e1", "Next")]), PIC, mut out)
+    a.text(a.model_id, "{\"do\":\"open\",\"app\":\"Notes\"}{\"do\":\"press\",\"keys\":\"cmd+n\"}", 0, mut out)
+    assert acts(out) == 1
+    a.acted(a.act_id, true, "", 0, mut out)
+    assert acts(out) == 1
+    a.heard_all("Open my notes and write.", 0, mut out)
+    assert acts(out) == 2
+}
+
+test "more words change the plan" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("open my notes", true, 0, mut out)
+    a.saw(a.look_id, screen("Finder", []), PIC, mut out)
+    a.heard_all("open my notes and write hello", 0, mut out)
+    assert a.phase == .Looking
+    assert a.goal == "open my notes and write hello"
+}
+
+test "simple requests do not need a model" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("Open Safari.", false, 0, mut out)
+    assert acts(out) == 1
+    a.acted(a.act_id, true, "", 0, mut out)
+    assert a.phase == .Idle
+    assert instant("Open Safari and find cats") is .None
+    assert instant("open my calendar") is .None
+    assert instant("Hey Rakta, stop!") is .Some(.Stop)
+    assert instant("go to example.com") is .Some(.Do(_))
+}
+
+test "an unknown app falls back to the model" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("open settings", false, 0, mut out)
+    a.acted(a.act_id, false, "No app called that.", 0, mut out)
+    a.quiet(a.quiet_id, true, mut out)
+    assert a.phase == .Looking
+}
+
+test "it gives up after repeated failures" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("do the thing for me", false, 0, mut out)
+    let tries: u64 = 0
+    while a.busy() && tries < 20 {
+        a.saw(a.look_id, screen("Notes", [button("e1", "Next")]), PIC, mut out)
+        a.text(a.model_id, "{\"do\":\"click\",\"ref\":\"e1\"}", 0, mut out)
+        a.acted(a.act_id, false, "Nothing happened.", 0, mut out)
+        a.quiet(a.quiet_id, true, mut out)
+        tries += 1
+    }
+    assert tries == MOST_FAILURES
+}
+
+test "answers to cancelled work are ignored" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("do the thing for me", false, 0, mut out)
+    let old = a.look_id
+    a.add("use the other window", mut out)
+    a.saw(old, screen("Notes", []), PIC, mut out)
+    assert a.phase == .Looking
+}
+
+test "a plain answer without steps is still shown" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", []), "It is a note about lunch.", mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    assert out.contains(Effect.Say("It is a note about lunch."))
+    assert a.phase == .Idle
+}
+
+test "objects are found in messy answers" {
+    let s = Splitter {}
+    let got = s.take("```json\n[{\"do\":\"type\",\"text\":\"a } b \\\" {\"},\n {\n\"do\":")
+    assert got.len() == 1
+    let more = s.take("\"look\"}\n]\n```")
+    assert more.len() == 1
+    assert (std.json.decode<Action>(more[0])?).do == "look"
+}
+
+test "risky steps are caught" {
+    let r = screen("Safari", [
+        button("e1", "Place Order"), button("e2", "How to delete a file you no longer need today")
+        Item { ref: "e3", role: "password field", name: "Password" }
+        Item { ref: "e4", role: "field", name: "Write a message", focused: true }
+    ])
+    assert judge(Action { do: "click", ref: .Some("e1") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "click", ref: .Some("e2") }, r, PIC, false) is .Allow
+    assert judge(Action { do: "type", ref: .Some("e3"), text: .Some("x") }, r, PIC, false) is .Refuse(_)
+    assert judge(Action { do: "press", keys: .Some("Return") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "press", keys: .Some("cmd+enter") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "type", text: .Some("hi\n") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "type", text: .Some("hi") }, r, PIC, false) is .Allow
+    assert judge(Action { do: "press", keys: .Some("cmd+l"), risky: .Some(true) }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "menu", path: .Some(["File", "Move to Trash"]) }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "press", keys: .Some("return") }, screen("Terminal", []), PIC, false) is .Ask(_)
+    assert judge(Action { do: "press", keys: .Some("a") }, screen("Notes", []), PIC, true) is .Ask(_)
+    assert judge(Action { do: "click", ref: .Some("e99") }, r, PIC, false) is .Refuse(_)
+}
+
+test "a click by place is checked against what is really there" {
+    // The Send button is at 10,10 on the desktop, which is 10,8 in the half-size picture.
+    let r = screen("Mail", [button("e1", "Send")])
+    assert judge(Action { do: "click", x: .Some(10.0), y: .Some(8.0), what: .Some("Close") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "click", x: .Some(900.0), y: .Some(400.0) }, r, PIC, false) is .Ask(_)
+}
+
+test "the message lists the screen" {
+    let a = Agent { goal: "find it", history: ["Done: open Notes"], reading: screen("Notes", [button("e1", "Next \"page\"")]), picture: PIC, notes: ["call me Sam"] }
+    let text = a.message()
+    assert text.contains("Request: find it")
+    assert text.contains("e1 button \"Next \\\"page\\\"\" @15,10")
+    assert text.contains("- call me Sam")
+    a.blind = true
+    assert a.message().contains("There is no picture")
+}
+
+test "some models count places from 0 to 1000" {
+    let a = Agent { grid: true }
+    let out: Vec<Effect> = []
+    a.start("do the thing for me", false, 0, mut out)
+    a.saw(a.look_id, screen("Notes", []), PIC, mut out)
+    let middle = a.picture.to_desktop(500.0, 500.0)
+    assert middle.0 == 1000.0 && middle.1 == 500.0
+    assert a.message().contains("1000,1000")
+}
+
+test "an OK pressed before it could be read does not count" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Mail", [button("e1", "Send")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    a.allow(READ_FIRST_NS / 2, mut out)
+    assert acts(out) == 0
+    a.allow(READ_FIRST_NS, mut out)
+    assert acts(out) == 1
+    // The mouse that pressed Allow may still move a little.
+    a.took_over(READ_FIRST_NS + 1_000, mut out)
+    assert a.phase == .Acting
+}
+
+test "a result that cannot be seen is not called done" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}{\"do\":\"done\",\"text\":\"Opened\"}", mut out)
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.quiet(a.quiet_id, false, mut out)
+    assert !out.contains(Effect.Say("Opened"))
+    assert a.phase == .Looking
+}
+
+test "it stops when nothing it does changes the screen" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("do the thing for me", false, 0, mut out)
+    let turns: u64 = 0
+    while a.busy() && turns < 20 {
+        a.saw(a.look_id, screen("Notes", [button("e1", "Next")]), PIC, mut out)
+        a.text(a.model_id, "{\"do\":\"click\",\"ref\":\"e1\"}", 0, mut out)
+        a.acted(a.act_id, true, "", 0, mut out)
+        a.model_ended(a.model_id, "", 0, mut out)
+        a.quiet(a.quiet_id, false, mut out)
+        turns += 1
+    }
+    assert turns == MOST_STILL
+    assert out.contains(Effect.Finished(.Failed))
+}
+
+test "nothing runs after a step that could not be read" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":}{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    assert acts(out) == 0
+    assert a.phase == .Settling
+}
+
+test "an empty answer is not the end" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", []), "", mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    assert a.phase == .Settling
+}
+
+test "show me, don't touch" {
+    let a = Agent { only_show: true }
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"draw\",\"ref\":\"e1\"}{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    assert acts(out) == 0
+    let drew = false
+    for e in out { if e is .Draw { .. } { drew = true } }
+    assert drew
+}
+
+test "a quick command that ran early does not run twice" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("open visual studio code", true, 0, mut out)
+    a.acted(a.act_id, true, "", 0, mut out)
+    assert a.already_did == plain("Open Visual Studio Code.")
+}
+
+/// What a quick command does, in words. Empty if it needs the model.
+priv fn step(said: str) -> str { if instant(said) is .Some(q) && q is .Do(a) { a.describe(.None) } else { "" } }
+
+test "quick commands" {
+    assert step("Scroll down a bit.") == "scroll down"
+    assert step("press command shift T") == "press cmd+shift+t"
+    assert step("Press enter") == "press return"
+    assert step("Type Hello Sam.") == "type “Hello Sam”"
+    assert step("type hello in the search box") == ""
+    assert step("open example dot com") == "open example.com"
+    assert step("switch to Safari") == "open safari"
+    assert step("next tab") == "press ctrl+tab"
+    assert step("press the big button") == ""
+    assert instant("again") is .Some(.Again)
+    assert instant("Remember that I use Chrome.") == .Some(.Remember("I use Chrome"))
+    assert instant("cancel my 3pm meeting") is .None
+}
+
+test "again repeats the last quick command" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("scroll down", false, 0, mut out)
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.start("again", false, 0, mut out)
+    assert acts(out) == 2
+}
+
+test "only clear words answer a question" {
+    assert spoken_reply("Yes, allow it.") == .Allow
+    assert spoken_reply("Yes") == .Unclear
+    assert spoken_reply("Don't allow.") == .Refuse
+    assert spoken_reply("allow all the cookies") == .Other
+}
+
+test "more risky steps are caught" {
+    let r = screen("Preview", [
+        Item { ref: "e1", role: "button", name: "OK", dialog: true }, Item { ref: "e2", role: "button", name: "Cancel", dialog: true }
+        Item { ref: "e3", role: "button", name: "Get for $4.99" }
+    ])
+    r.dialog_text = "Delete this report?"
+    assert judge(Action { do: "click", ref: .Some("e1") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "click", ref: .Some("e2") }, r, PIC, false) is .Allow
+    assert judge(Action { do: "click", ref: .Some("e3") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "press", keys: .Some("return") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "press", keys: .Some("delete") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "press", keys: .Some("ctrl+cmd+q") }, r, PIC, false) is .Refuse(_)
+    assert judge(Action { do: "open", url: .Some("shortcuts://run") }, r, PIC, false) is .Ask(_)
+    assert judge(Action { do: "open", url: .Some("https://example.com/?q=cats") }, r, PIC, false) is .Allow
+    assert judge(Action { do: "type", text: .Some("sudo rm -rf /") }, screen("Terminal", []), PIC, false) is .Refuse(_)
+    assert judge(Action { do: "menu", path: .Some(["Apple", "Log Out Sam…"]) }, r, PIC, false) is .Refuse(_)
+    let asks = screen("macOS", [button("e1", "Allow")])
+    asks.bundle = "com.apple.SecurityAgent"
+    assert judge(Action { do: "click", ref: .Some("e1") }, asks, PIC, false) is .Refuse(_)
+}
+
+test "every language can be heard" {
+    assert plain("संगीत खोलो.") == "संगीत खोलो"
+    assert step("Type “héllo”") == "type ““héllo””"
+    assert instant("Remember, that मैं Chrome use करता हूँ") is .Some(.Remember(_))
+}
+
+test "music without a model" {
+    assert step("Open the Music.") == "open music"
+    assert step("open the music app") == "open music"
+    assert step("Play the music") == "press playpause"
+    assert step("next song") == "press nexttrack"
+    assert step("play Shape of You") == ""
+}
+
+/// Words, numbers and steps that a person, an app or a model could really send. None may stop Rakta.
+test "nothing from outside can stop Rakta" {
+    let nasty: Vec<str> = [
+        "", " ", ".", "“”", "“Play”", "संगीत खोलो", "音楽を開く", "🎵", "a🎵", "🎵 a", "é", "…", "\u{0}", "\n\n", "press ", "type ", "open ", "remember that ", "scroll down 99999999999999999999"
+        "open 🎵", "press é", "type é.", "remember that é", "$", "$é9", "Remember, that é", "scroll up -5", "hey rakta", "please please please",
+    ]
+    for t in nasty {
+        let _ = plain(t)
+        let _ = instant(t)
+        let _ = spoken_reply(t)
+        let _ = risky_word(t)
+        for goal in nasty {
+            let a = Agent {}
+            let out: Vec<Effect> = []
+            a.start("work with $goal", false, 0, mut out)
+            let r = screen(t, [button("e1", t), Item { ref: "e2", role: "field", name: goal.clone(), value: t.clone(), focused: true, dialog: true }])
+            r.dialog_text = goal.clone()
+            a.saw(a.look_id, move r, PIC, mut out)
+            for name in ["click", "type", "press", "scroll", "drag", "menu", "open", "wait", "draw", "say", "style", "zzz"] {
+                let action = Action { do: name.clone(), ref: .Some("e1"), text: .Some(t.clone()), keys: .Some(goal.clone()), url: .Some(t.clone()), app: .Some(goal.clone()), path: .Some([t.clone()]), what: .Some(goal.clone()) }
+                let _ = action.describe(a.reading.target(action, a.picture))
+                let _ = judge(action, a.reading, a.picture, false)
+            }
+            for line in ["{\"do\":\"click\",\"ref\":\"e1\"}", "{\"do\":\"say\",\"text\":${std.json.encode(t)}}", "{$t}", t.clone()] { a.text(a.model_id, line, 0, mut out) }
+            a.model_ended(a.model_id, "", 0, mut out)
+        }
+    }
+    for n in [0.0f64, -1.0, 1.0e300, -1.0e300, 0.5] {
+        let a = Action { do: "click", x: .Some(n), y: .Some(n) }
+        let _ = a.describe(.None)
+        let _ = judge(a, screen("Notes", [button("e1", "Next")]), PIC, false)
+    }
+}
+
+test "an app that macOS has not allowed yet is asked for, and the request can go on" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    a.start("play my favourite song in Music", false, 0, mut out)
+    a.saw(a.look_id, screen("Music", []), PIC, mut out)
+    a.text(a.model_id, "{\"do\":\"press\",\"keys\":\"cmd+f\"}\n", 0, mut out)
+    assert a.act_id != 0
+    out.clear()
+    a.locked_out(a.act_id, "Music", "com.apple.Music", mut out)
+    assert out.contains(.AskControl { bundle: "com.apple.Music" })
+    assert out.contains(.Finished(.Failed))
+    out.clear()
+    a.start("try again", false, 0, mut out)
+    assert a.goal == "play my favourite song in Music"
+    assert out.contains(.Look(a.look_id))
+}
+
+test "a step that changed nothing is worth a second thought" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    assert !a.in_trouble()
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    a.quiet(a.quiet_id, false, mut out)
+    assert a.in_trouble()
+    // The next click uses the real mouse, because pressing the button did nothing.
+    out.clear()
+    a.saw(a.look_id, screen("Notes", [button("e1", "Next")]), PIC, mut out)
+    a.text(a.model_id, "{\"do\":\"click\",\"ref\":\"e1\"}", 0, mut out)
+    let mouse = false
+    for e in out { if e is .Act { action } && action.by_mouse is .Some(true) { mouse = true } }
+    assert mouse
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    a.quiet(a.quiet_id, true, mut out)
+    assert !a.in_trouble()
+}
+
+test "with only some apps allowed, lost clicks end soon and name the switch" {
+    let a = Agent { weak_hands: true }
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Notes", [button("e1", "Next")]), "{\"do\":\"click\",\"ref\":\"e1\"}", mut out)
+    for i in 0u64..2 {
+        a.acted(a.act_id, true, "", 0, mut out)
+        a.model_ended(a.model_id, "", 0, mut out)
+        a.quiet(a.quiet_id, false, mut out)
+        if i == 0 {
+            a.saw(a.look_id, screen("Notes", [button("e1", "Next")]), PIC, mut out)
+            a.text(a.model_id, "{\"do\":\"click\",\"ref\":\"e1\"}", 0, mut out)
+        }
+    }
+    assert a.phase == .Idle
+    assert out.contains(Effect.Say(ONLY_SOME_APPS))
+    assert out.contains(Effect.AskControl(""))
+}
+
+priv fn address(said: str) -> str { if instant(said) is .Some(q) && q is .Do(a) { a.url ?? "" } else { "" } }
+
+test "a search opens its results page, with nothing to type or press" {
+    let comedy = "https://www.youtube.com/results?search_query=standup%20comedy%20video"
+    assert address("Open YouTube and search for the standup comedy video.") == comedy
+    assert address("search for standup comedy video on YouTube") == comedy
+    assert address("Search Google for tea & cake") == "https://www.google.com/search?q=tea%20cake"
+    assert address("open youtube and search for हिंदी गाने").starts_with("https://www.youtube.com/results?search_query=%E0")
+    assert instant("open youtube and search for cats and play the first one") is .None
+    assert instant("search for my file") is .None
+}
+
+test "Return that changes nothing counts as a step that did not work" {
+    let a = Agent {}
+    let out: Vec<Effect> = []
+    answered(mut a, screen("Browser", []), "{\"do\":\"press\",\"keys\":\"Enter\"}", mut out)
+    a.acted(a.act_id, true, "", 0, mut out)
+    a.model_ended(a.model_id, "", 0, mut out)
+    a.quiet(a.quiet_id, false, mut out)
+    assert a.still == 1
+    assert !Action { do: "press", keys: .Some("cmd+c") }.should_show()
+}
